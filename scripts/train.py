@@ -1,5 +1,8 @@
 import hydra
+import torch
 from omegaconf import DictConfig
+
+torch.multiprocessing.set_sharing_strategy("file_system")
 
 from fastwam.runtime import run_training
 from fastwam.utils.config_resolvers import register_default_resolvers
