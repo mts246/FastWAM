@@ -10,6 +10,16 @@ runs/
 evaluate_results/
 .deepspeed*
 
+# Local debug dumps / runtime artifacts
+fastwam_dump*/
+debug_train_input/
+experiments/
+cmd.txt
+*.log
+
+# Vendored third-party copies (keep RoboTwin in tree but not duplicates)
+third_party/RoboTwin_new/
+
 
 # ai coding
 .codex/
