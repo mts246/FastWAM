@@ -1,0 +1,31 @@
+# @package _global_
+
+defaults:
+  - override /data: so_arm101
+  - override /model: fastwam
+  - _self_
+
+# dataloading
+batch_size: 2
+num_workers: 4
+
+model:
+  mot_checkpoint_mixed_attn: false   # 训练时若显存吃紧改 true 开 gradient checkpointing
+  skip_dit_load_from_pretrain: true  # 跳过 Wan2.2 + ActionDiT 初始权重加载（被 resume 完全覆盖）
+  action_dit_pretrained_path: null
+
+# scheduler
+lr_scheduler_type: "cosine"
+learning_rate: 1.0e-5      # 微调用更小的 LR
+num_epochs: 100            # 数据小（25 episodes），多跑几轮
+max_steps: null
+log_every: 10
+save_every: 500
+eval_every: 200
+eval_num_inference_steps: 10
+
+# training
+gradient_accumulation_steps: 1
+weight_decay: 1.0e-2
+# 全量微调起点
+resume: /m2v_intern/genghaotian/FastWAM/checkpoints/fastwam_release/step_024000.pt
