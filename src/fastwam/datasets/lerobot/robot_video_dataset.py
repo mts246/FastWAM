@@ -152,9 +152,9 @@ class RobotVideoDataset(torch.utils.data.Dataset):
 
         video = video.view(num_cameras, T_video, C, H, W)  # [num_cameras, T_video, C, H, W]
         if self.concat_multi_camera == "robotwin":
-            if num_cameras != 3:
+            if num_cameras not in (2, 3):
                 raise ValueError(
-                    f"`concat_multi_camera='robotwin'` requires exactly 3 cameras, got {num_cameras}"
+                    f"`concat_multi_camera='robotwin'` requires 2 or 3 cameras, got {num_cameras}"
                 )
             cam_top = transforms_F.resize(
                 video[0],
@@ -168,12 +168,15 @@ class RobotVideoDataset(torch.utils.data.Dataset):
                 interpolation=transforms_F.InterpolationMode.BILINEAR,
                 antialias=True,
             )  # [T_video, C, 128, 160]
-            cam_right = transforms_F.resize(
-                video[2],
-                size=[128, 160],
-                interpolation=transforms_F.InterpolationMode.BILINEAR,
-                antialias=True,
-            )  # [T_video, C, 128, 160]
+            if num_cameras == 3:
+                cam_right = transforms_F.resize(
+                    video[2],
+                    size=[128, 160],
+                    interpolation=transforms_F.InterpolationMode.BILINEAR,
+                    antialias=True,
+                )  # [T_video, C, 128, 160]
+            else:
+                cam_right = torch.zeros_like(cam_left)  # black placeholder
             bottom = torch.cat([cam_left, cam_right], dim=-1)  # [T_video, C, 128, 320]
             video = torch.cat([cam_top, bottom], dim=-2)  # [T_video, C, 384, 320]
         elif num_cameras > 1:

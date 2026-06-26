@@ -41,6 +41,7 @@ class Wan22Trainer:
         self.max_steps = int(max_steps) if max_steps is not None else None
         self.log_every = int(cfg.log_every)
         self.save_every = int(cfg.save_every)
+        self.save_state_every = int(cfg.get("save_state_every", self.save_every))
         self.eval_every = int(cfg.eval_every)
         self.eval_num_inference_steps = int(cfg.eval_num_inference_steps)
         self.gradient_accumulation_steps = int(cfg.gradient_accumulation_steps)
@@ -580,21 +581,25 @@ class Wan22Trainer:
         with open(state_file, "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=True, indent=2)
 
-    def save_checkpoint(self):
+    def save_checkpoint(self, save_weights: bool = True, save_state: bool = True):
         step_tag = f"step_{self.global_step:06d}"
 
-        self.accelerator.wait_for_everyone()
         ckpt_path = None
-        if self.accelerator.is_main_process:
-            ckpt_path = self._save_weights_checkpoint(step_tag=step_tag)
-        self.accelerator.wait_for_everyone()
+        state_path = None
 
-        state_path = os.path.join(self.state_dir, step_tag)
-        ensure_dir(state_path)
-        self.accelerator.save_state(output_dir=state_path)
-        if self.accelerator.is_main_process:
-            self._save_trainer_state(state_path)
-        self.accelerator.wait_for_everyone()
+        if save_weights:
+            self.accelerator.wait_for_everyone()
+            if self.accelerator.is_main_process:
+                ckpt_path = self._save_weights_checkpoint(step_tag=step_tag)
+            self.accelerator.wait_for_everyone()
+
+        if save_state:
+            state_path = os.path.join(self.state_dir, step_tag)
+            ensure_dir(state_path)
+            self.accelerator.save_state(output_dir=state_path)
+            if self.accelerator.is_main_process:
+                self._save_trainer_state(state_path)
+            self.accelerator.wait_for_everyone()
 
         return {"weights_path": ckpt_path, "state_path": state_path}
 
@@ -759,8 +764,10 @@ class Wan22Trainer:
                                 eval_payload["eval/action_l1"] = float(metrics["action_l1"])
                             self._wandb_log(eval_payload)
 
-                    if self.save_every > 0 and self.global_step % self.save_every == 0:
-                        ckpt_info = self.save_checkpoint()
+                    save_w = self.save_every > 0 and self.global_step % self.save_every == 0
+                    save_s = self.save_state_every > 0 and self.global_step % self.save_state_every == 0
+                    if save_w or save_s:
+                        ckpt_info = self.save_checkpoint(save_weights=save_w, save_state=save_s)
                         if self.accelerator.is_main_process:
                             logger.info(
                                 "[ckpt] step=%d weights=%s state=%s",
