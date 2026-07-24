@@ -20,6 +20,7 @@ num_epochs: 1
 max_steps: null
 log_every: 10
 save_every: 100
+save_latest_state_every: 0   # >0 时每 N step 把最新 state 覆盖写到 <state_dir>/latest/，方便 resume
 eval_every: 50
 eval_num_inference_steps: 10
 

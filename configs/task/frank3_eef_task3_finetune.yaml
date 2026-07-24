@@ -1,0 +1,31 @@
+# @package _global_
+
+defaults:
+  - override /data: frank3_eef_task3
+  - override /model: fastwam
+  - _self_
+
+# dataloading
+batch_size: 2
+num_workers: 4
+
+model:
+  mot_checkpoint_mixed_attn: false
+  skip_dit_load_from_pretrain: false
+  action_dit_pretrained_path: null
+
+# scheduler
+lr_scheduler_type: "cosine"
+learning_rate: 1.0e-5
+num_epochs: 50
+max_steps: null
+log_every: 10
+save_every: 1000
+save_state_every: 4000
+eval_every: 200
+eval_num_inference_steps: 10
+
+# training
+gradient_accumulation_steps: 1
+weight_decay: 1.0e-2
+resume: null

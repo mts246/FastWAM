@@ -337,6 +337,20 @@ class FastWAMServicer(services_pb2_grpc.AsyncInferenceServicer):
         self.action_target_dim = int(merger.get("action_target_dim", 14))
         self.state_target_dim = int(merger.get("state_target_dim", 14))
 
+        # Detect whether the loaded model needs `num_video_frames` (joint / idm variants).
+        # Vanilla fastwam.infer_action does not take this argument; joint / idm do.
+        import inspect
+        sig = inspect.signature(self.model.infer_action)
+        self.needs_num_video_frames = "num_video_frames" in sig.parameters
+        if self.needs_num_video_frames:
+            self.num_video_frames = int(cfg.data.train.num_frames)
+            LOG.info(
+                "Model %s takes `num_video_frames`; using %d from cfg.data.train.num_frames.",
+                type(self.model).__name__, self.num_video_frames,
+            )
+        else:
+            self.num_video_frames = None
+
         LOG.info("Loading text embedding cache for prompt: %r", args.prompt)
         prompt_str = DEFAULT_PROMPT_TEMPLATE.format(task=args.prompt)
         LOG.info("  resolved prompt: %r", prompt_str)
@@ -535,7 +549,7 @@ class FastWAMServicer(services_pb2_grpc.AsyncInferenceServicer):
 
         # 3) FastWAM action diffusion
         t0 = time.perf_counter()
-        out = self.model.infer_action(
+        infer_kwargs = dict(
             prompt=None,
             input_image=input_image,
             proprio=proprio,
@@ -544,6 +558,9 @@ class FastWAMServicer(services_pb2_grpc.AsyncInferenceServicer):
             context_mask=self.context_mask,
             num_inference_steps=self.num_inference_steps,
         )
+        if self.needs_num_video_frames:
+            infer_kwargs["num_video_frames"] = self.num_video_frames
+        out = self.model.infer_action(**infer_kwargs)
         infer_ms = (time.perf_counter() - t0) * 1000.0
 
         # 4) inverse-normalize, slice n_motors, build TimedAction list

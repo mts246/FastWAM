@@ -1,0 +1,114 @@
+train:
+  _target_: fastwam.datasets.lerobot.robot_video_dataset.RobotVideoDataset
+  dataset_dirs:
+    - /m2v_intern/genghaotian/FastWAM/data/lerobot_so_arm101_genghaotian_v21
+  shape_meta:
+    images:
+      - key: front
+        raw_shape: [3, 480, 640]
+        shape: [3, 240, 320]
+      - key: wrist.left
+        raw_shape: [3, 480, 640]
+        shape: [3, 240, 320]
+    action:
+      - key: default
+        raw_shape: 6   # SO-ARM101 单臂 6 自由度
+        shape: 6
+    state:
+      - key: default
+        raw_shape: 6
+        shape: 6
+  num_frames: 33
+  global_sample_stride: 1
+  action_video_freq_ratio: 4   # 32 actions / 9 video frames（与 robotwin 一致）
+  video_size: [384, 320]
+  camera_key: null
+  val_set_proportion: 0.05
+  is_training_set: true
+  # 首次训练设 null，自动计算并落盘到 ${output_dir}/dataset_stats.json；
+  # 之后复用时填具体路径（建议两次训练之间复用）。
+  pretrained_norm_stats: null
+  skip_padding_as_possible: false
+  concat_multi_camera: "robotwin"   # top=front, bottom-left=wrist, bottom-right=black
+  processor:
+    _target_: fastwam.datasets.lerobot.processors.fastwam_processor.FastWAMProcessor
+    shape_meta: ${data.train.shape_meta}
+    num_obs_steps: ${data.train.num_frames}
+    num_output_cameras: 2          # 你只有两路相机
+    action_output_dim: 14          # 关键：复用预训练 14 维投影头
+    proprio_output_dim: 14
+    action_state_transforms: null
+    use_stepwise_action_norm: False
+    norm_default_mode: "z-score"
+    norm_exception_mode: null
+    action_state_merger:
+      _target_: fastwam.datasets.lerobot.transforms.action_state_merger.ConcatLeftAlign
+      action_target_dim: 14        # ConcatLeftAlign 会自动右侧 pad 6→14
+      state_target_dim: 14
+    train_transforms:
+      - _target_: fastwam.datasets.lerobot.transforms.image.ToTensor
+      - _target_: torchvision.transforms.Resize
+        size: [240, 320]
+    val_transforms:
+      - _target_: fastwam.datasets.lerobot.transforms.image.ToTensor
+      - _target_: torchvision.transforms.Resize
+        size: [240, 320]
+  text_embedding_cache_dir: ./data/text_embeds_cache/so_arm101_task2
+  context_len: 128
+
+val:
+  _target_: fastwam.datasets.lerobot.robot_video_dataset.RobotVideoDataset
+  dataset_dirs:
+    - /m2v_intern/genghaotian/FastWAM/data/lerobot_so_arm101_genghaotian_v21
+  shape_meta:
+    images:
+      - key: front
+        raw_shape: [3, 480, 640]
+        shape: [3, 240, 320]
+      - key: wrist.left
+        raw_shape: [3, 480, 640]
+        shape: [3, 240, 320]
+    action:
+      - key: default
+        raw_shape: 6
+        shape: 6
+    state:
+      - key: default
+        raw_shape: 6
+        shape: 6
+  num_frames: 33
+  global_sample_stride: 1
+  action_video_freq_ratio: 4
+  video_size: [384, 320]
+  camera_key: null
+  val_set_proportion: 0.05
+  is_training_set: false
+  # runtime.py 会把 train 的 stats 路径自动注入 val
+  pretrained_norm_stats: null
+  skip_padding_as_possible: false
+  concat_multi_camera: "robotwin"
+  processor:
+    _target_: fastwam.datasets.lerobot.processors.fastwam_processor.FastWAMProcessor
+    shape_meta: ${data.val.shape_meta}
+    num_obs_steps: ${data.val.num_frames}
+    num_output_cameras: 2
+    action_output_dim: 14
+    proprio_output_dim: 14
+    action_state_transforms: null
+    use_stepwise_action_norm: False
+    norm_default_mode: "z-score"
+    norm_exception_mode: null
+    action_state_merger:
+      _target_: fastwam.datasets.lerobot.transforms.action_state_merger.ConcatLeftAlign
+      action_target_dim: 14
+      state_target_dim: 14
+    train_transforms:
+      - _target_: fastwam.datasets.lerobot.transforms.image.ToTensor
+      - _target_: torchvision.transforms.Resize
+        size: [240, 320]
+    val_transforms:
+      - _target_: fastwam.datasets.lerobot.transforms.image.ToTensor
+      - _target_: torchvision.transforms.Resize
+        size: [240, 320]
+  text_embedding_cache_dir: ./data/text_embeds_cache/so_arm101_task2
+  context_len: 128

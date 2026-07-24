@@ -42,6 +42,7 @@ class Wan22Trainer:
         self.log_every = int(cfg.log_every)
         self.save_every = int(cfg.save_every)
         self.save_state_every = int(cfg.get("save_state_every", self.save_every))
+        self.save_latest_state_every = int(cfg.get("save_latest_state_every", 0))
         self.eval_every = int(cfg.eval_every)
         self.eval_num_inference_steps = int(cfg.eval_num_inference_steps)
         self.gradient_accumulation_steps = int(cfg.gradient_accumulation_steps)
@@ -139,6 +140,11 @@ class Wan22Trainer:
                 "wandb logging is enabled in config (`wandb.enabled=true`) but wandb is not installed."
             ) from e
 
+        wandb_id = self.cfg.wandb.get("id", None) if hasattr(self.cfg.wandb, "get") else getattr(self.cfg.wandb, "id", None)
+        wandb_resume = self.cfg.wandb.get("resume", None) if hasattr(self.cfg.wandb, "get") else getattr(self.cfg.wandb, "resume", None)
+        wandb_id = None if wandb_id in (None, "null", "") else str(wandb_id)
+        wandb_resume = None if wandb_resume in (None, "null", "") else str(wandb_resume)
+
         self.wandb_run = wandb.init(
             entity=self.cfg.wandb.workspace,
             project=self.cfg.wandb.project,
@@ -146,12 +152,16 @@ class Wan22Trainer:
             group=None if self.cfg.wandb.group in (None, "null", "") else str(self.cfg.wandb.group),
             mode=self.cfg.wandb.mode,
             dir=self.output_dir,
+            id=wandb_id,
+            resume=wandb_resume,
         )
         logger.info(
-            "Initialized wandb run: workspace=%s project=%s name=%s",
+            "Initialized wandb run: workspace=%s project=%s name=%s id=%s resume=%s",
             self.cfg.wandb.workspace,
             self.cfg.wandb.project,
             self.cfg.wandb.name,
+            wandb_id,
+            wandb_resume,
         )
 
     def _wandb_log(self, payload: dict):
@@ -775,6 +785,22 @@ class Wan22Trainer:
                                 ckpt_info["weights_path"],
                                 ckpt_info["state_path"],
                             )
+
+                    if (
+                        self.save_latest_state_every > 0
+                        and self.global_step % self.save_latest_state_every == 0
+                    ):
+                        latest_state_path = os.path.join(self.state_dir, "latest")
+                        ensure_dir(latest_state_path)
+                        self.accelerator.save_state(output_dir=latest_state_path)
+                        if self.accelerator.is_main_process:
+                            self._save_trainer_state(latest_state_path)
+                            logger.info(
+                                "[ckpt-latest] step=%d state=%s",
+                                self.global_step,
+                                latest_state_path,
+                            )
+                        self.accelerator.wait_for_everyone()
 
                     if self.global_step >= self.max_steps:
                         ckpt_info = self.save_checkpoint()
