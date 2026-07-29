@@ -89,16 +89,37 @@ class RelativeJointTransform:
         # for close-loop eval, "action" may not be in batch
         if "action" not in batch:
             return batch
-        
         for k in self.keys:
             # NOTE: fixed to the first frame
             batch["action"][k] = batch["action"][k] - batch["state"][k][..., :1, :]
-
         return batch
 
     def backward(self, batch: Dict):
         for k in self.keys:
             # NOTE: fixed to the first frame
             batch["action"][k] = batch["action"][k] + batch["state"][k][..., :1, :]
-        
+        return batch
+
+
+class RelativeJointKeepGripperTransform:
+    def __init__(self, keys: List[str], num_joints: int = 7):
+        self.keys = keys
+        self.num_joints = num_joints
+
+    def forward(self, batch: Dict):
+        if "action" not in batch:
+            return batch
+        for k in self.keys:
+            batch["action"][k][..., :self.num_joints] = (
+                batch["action"][k][..., :self.num_joints]
+                - batch["state"][k][..., :1, :self.num_joints]
+            )
+        return batch
+
+    def backward(self, batch: Dict):
+        for k in self.keys:
+            batch["action"][k][..., :self.num_joints] = (
+                batch["action"][k][..., :self.num_joints]
+                + batch["state"][k][..., :1, :self.num_joints]
+            )
         return batch

@@ -17,7 +17,7 @@ model:
 # scheduler
 lr_scheduler_type: "cosine"
 learning_rate: 1.0e-5
-num_epochs: 50
+num_epochs: 30
 max_steps: null
 log_every: 10
 save_every: 2000
@@ -29,4 +29,4 @@ eval_num_inference_steps: 10
 # training
 gradient_accumulation_steps: 1
 weight_decay: 1.0e-2
-resume: null
+resume: /ytech_m2v5_hdd/xiteng/datasets/fastwam/training/fastwam_agibot_5B_1B_midtrain_multitask_permicro_a2vcond_240c_bs40_accum4_offline_20260724_120941/run/checkpoints/weights/step_012000.pt

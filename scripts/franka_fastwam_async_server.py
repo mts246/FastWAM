@@ -15,14 +15,14 @@ inverse z-score — the only differences are the defaults:
   * 8 motor keys (7 FR3 joints + gripper) instead of 6 so-arm101 joints;
   * camera keys ``camera1``/``camera2`` (Franka robot observation keys) instead
     of ``front``/``wrist``;
-  * fps=15 (Franka training rate).
+  * fps=30 (Franka training and control rate).
 
 The merged target dim (Franka=16) and ``n_motors``=len(motor_keys)=8 are read
 from the run-config / motor-keys automatically, so no code change is needed.
 
 RPC summary:
   Ready                       -> Empty                (health check)
-  SendPolicyInstructions(...) -> Empty                (ignored; model is loaded at startup)
+  SendPolicyInstructions(...) -> PolicySetupAck       (protocol v2; model loaded at startup)
   SendObservations(stream)    -> Empty                (cache latest TimedObservation)
   GetActions(Empty)           -> Actions(pickle list[TimedAction])
 
@@ -35,7 +35,7 @@ Usage on KML:
       --text-cache data/text_embeds_cache/frank3 \\
       --prompt     "Stack three paper cups." \\
       --port 15173 \\
-      --action-horizon 32 --actions-per-chunk 16 --fps 15 \\
+      --action-horizon 32 --actions-per-chunk 16 --fps 30 \\
       --cam-keys camera1 camera2
 
 Then on KML run the WebSocket tunnel server (already in the lerobot repo):
@@ -51,7 +51,7 @@ And on the Franka host run the joint-space async client:
       --server_address=127.0.0.1:8080 \\
       --policy_type=act --pretrained_name_or_path=/dummy \\
       --actions_per_chunk=16 --chunk_size_threshold=0.6 \\
-      --aggregate_fn_name=latest_only --fps=15
+      --aggregate_fn_name=latest_only --fps=30
 """
 
 from __future__ import annotations
@@ -60,6 +60,7 @@ import argparse
 import hashlib
 import importlib.util
 import logging
+import os
 import pickle
 import sys
 import threading
@@ -79,8 +80,8 @@ from hydra.utils import instantiate
 from omegaconf import OmegaConf
 
 # ---- locate sibling repos -----------------------------------------------------
-FASTWAM_ROOT = Path("/m2v_intern/genghaotian/FastWAM").resolve()
-LEROBOT_SRC = Path("/m2v_intern/tujiahang/Projects/lerobot/src").resolve()
+FASTWAM_ROOT = Path(os.environ.get("FASTWAM_ROOT", "/m2v_intern/genghaotian/FastWAM")).resolve()
+LEROBOT_SRC = Path(os.environ.get("LEROBOT_SRC", "/m2v_intern/tujiahang/Projects/lerobot/src")).resolve()
 
 if str(FASTWAM_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(FASTWAM_ROOT / "src"))
@@ -107,6 +108,12 @@ services_pb2_grpc = _load_file_as_module(
     "lerobot.transport.services_pb2_grpc",
     LEROBOT_SRC / "lerobot/transport/services_pb2_grpc.py",
 )
+
+if not hasattr(services_pb2, "PolicySetupAck"):
+    raise RuntimeError(
+        f"LeRobot protobuf at {LEROBOT_SRC} is not async protocol v2; "
+        "copy the synchronized LeRobot src tree and set LEROBOT_SRC"
+    )
 
 
 # Inline copy of lerobot.transport.utils.receive_bytes_in_chunks to avoid pulling
@@ -166,6 +173,7 @@ class TimedData:
 @dataclass
 class TimedAction(TimedData):
     action: Action
+    server_send_timestamp: float | None = None
 
     def get_action(self):
         return self.action
@@ -175,6 +183,8 @@ class TimedAction(TimedData):
 class TimedObservation(TimedData):
     observation: RawObservation
     must_go: bool = False
+    client_send_timestamp: float | None = None
+    request_id: str | None = None
 
     def get_observation(self):
         return self.observation
@@ -391,63 +401,100 @@ class FastWAMServicer(services_pb2_grpc.AsyncInferenceServicer):
         return services_pb2.Empty()
 
     def SendPolicyInstructions(self, request, context):  # noqa: N802
-        # robot_client calls this once at the start of every session. Use it as a
-        # signal to wipe any stale observation cached from a previous client run,
-        # so the very first GetActions does not echo actions computed from old obs.
+        # A new client session invalidates any cached observation from an older run.
         with self.lock:
             self.last_obs = None
-            # Rotate dump subdir so each client session gets its own folder.
             if self.dump_dir_root is not None:
                 self._session_idx += 1
                 self.dump_dir = self.dump_dir_root / f"session_{self._session_idx:03d}"
                 self.dump_dir.mkdir(parents=True, exist_ok=True)
                 LOG.info("New session, dumping to %s", self.dump_dir)
-                # Always persist the raw bytes first so we never lose the payload.
-                raw = bytes(request.data)
+
+        raw = bytes(request.data)
+        if self.dump_dir is not None:
+            try:
+                (self.dump_dir / "client_policy_setup.pkl").write_bytes(raw)
+            except Exception as error:  # noqa: BLE001
+                LOG.warning("Failed to write client_policy_setup.pkl: %s", error)
+
+        # Decode without importing the full LeRobot package. The fabricated
+        # classes preserve dataclass state while keeping this server ROS-free.
+        try:
+            import io, json, pickle as _pkl
+
+            class _Stub:
+                def __init__(self, *args, **kwargs):
+                    self.__dict__.update(kwargs)
+                    if args:
+                        self.__dict__["_args"] = args
+
+                def __setstate__(self, state):
+                    if isinstance(state, dict):
+                        self.__dict__.update(state)
+                    else:
+                        self.__dict__["_state"] = state
+
+            class _PermissiveUnpickler(_pkl.Unpickler):
+                def find_class(self, module, name):
+                    try:
+                        return super().find_class(module, name)
+                    except Exception:
+                        return type(name, (_Stub,), {"__module__": module})
+
+            cfg = _PermissiveUnpickler(io.BytesIO(raw)).load()
+            fields = {
+                key: getattr(cfg, key)
+                for key in (
+                    "policy_type",
+                    "pretrained_name_or_path",
+                    "actions_per_chunk",
+                    "device",
+                    "rename_map",
+                    "lerobot_features",
+                    "protocol_version",
+                    "fps",
+                )
+                if hasattr(cfg, key)
+            }
+            if self.dump_dir is not None:
                 try:
-                    (self.dump_dir / "client_policy_setup.pkl").write_bytes(raw)
-                except Exception as e:  # noqa: BLE001
-                    LOG.warning("Failed to write client_policy_setup.pkl: %s", e)
-                # Best-effort decode via a permissive Unpickler that fabricates
-                # missing classes (RemotePolicyConfig, PolicyFeature, ...) on the fly.
-                try:
-                    import io, json, pickle as _pkl
-
-                    class _Stub:
-                        def __init__(self, *a, **kw):
-                            self.__dict__.update(kw)
-                            if a:
-                                self.__dict__["_args"] = a
-                        def __setstate__(self, state):
-                            if isinstance(state, dict):
-                                self.__dict__.update(state)
-                            else:
-                                self.__dict__["_state"] = state
-
-                    class _PermissiveUnpickler(_pkl.Unpickler):
-                        def find_class(self, module, name):
-                            try:
-                                return super().find_class(module, name)
-                            except Exception:
-                                return type(name, (_Stub,), {"__module__": module})
-
-                    cfg = _PermissiveUnpickler(io.BytesIO(raw)).load()
-                    fields = {
-                        k: getattr(cfg, k)
-                        for k in (
-                            "policy_type", "pretrained_name_or_path", "actions_per_chunk",
-                            "device", "rename_map", "lerobot_features",
-                        )
-                        if hasattr(cfg, k)
-                    }
                     (self.dump_dir / "client_policy_setup.json").write_text(
-                        json.dumps(fields, indent=2, default=lambda o: getattr(o, "__dict__", str(o)))
+                        json.dumps(fields, indent=2, default=lambda value: getattr(value, "__dict__", str(value)))
                     )
-                    LOG.info("Client policy setup: %s", fields)
-                except Exception as e:  # noqa: BLE001
-                    LOG.warning("Could not decode PolicySetup (kept .pkl): %s", e)
-        LOG.info("SendPolicyInstructions: new session started, cleared cached obs.")
-        return services_pb2.Empty()
+                except Exception as error:  # noqa: BLE001
+                    LOG.warning("Failed to write client_policy_setup.json: %s", error)
+            LOG.info("Client policy setup: %s", fields)
+        except Exception as error:  # noqa: BLE001
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"Could not decode PolicySetup: {error}")
+
+        protocol_version = getattr(cfg, "protocol_version", None)
+        client_fps = getattr(cfg, "fps", None)
+        client_actions_per_chunk = getattr(cfg, "actions_per_chunk", None)
+        if protocol_version != 2:
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "Franka client/server async protocol mismatch: "
+                f"server=2, client={protocol_version}; synchronize both checkouts",
+            )
+        if client_fps is None or int(client_fps) != self.fps:
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"Franka client/server fps mismatch: server={self.fps}, client={client_fps}",
+            )
+        if client_actions_per_chunk is not None and int(client_actions_per_chunk) != self.actions_per_chunk:
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "Franka client/server actions_per_chunk mismatch: "
+                f"server={self.actions_per_chunk}, client={client_actions_per_chunk}",
+            )
+
+        LOG.info("SendPolicyInstructions: protocol v2 session accepted.")
+        return services_pb2.PolicySetupAck(
+            protocol_version=2,
+            fps=self.fps,
+            policy_type="act",
+            actions_per_chunk=self.actions_per_chunk,
+        )
 
     def SendObservations(self, request_iterator, context):  # noqa: N802
         try:
@@ -467,6 +514,7 @@ class FastWAMServicer(services_pb2_grpc.AsyncInferenceServicer):
     def GetActions(self, request, context):  # noqa: N802
         with self.lock:
             obs = self.last_obs
+            self.last_obs = None
         if obs is None:
             # Return an *empty* Actions message (data=b""). robot_client treats
             # `len(actions_chunk.data) == 0` as "no result yet, retry next loop",
@@ -477,9 +525,9 @@ class FastWAMServicer(services_pb2_grpc.AsyncInferenceServicer):
             if not chunk:
                 return services_pb2.Actions(data=b"")
             return services_pb2.Actions(data=pickle.dumps(chunk))
-        except Exception:
+        except Exception as error:
             LOG.exception("GetActions: inference failed")
-            return services_pb2.Actions(data=b"")
+            context.abort(grpc.StatusCode.INTERNAL, f"FastWAM inference failed: {error}")
 
     # ---- inference ----
     @torch.no_grad()
@@ -578,8 +626,19 @@ class FastWAMServicer(services_pb2_grpc.AsyncInferenceServicer):
         infer_ms = (time.perf_counter() - t0) * 1000.0
 
         # 4) inverse-normalize, slice n_motors, build TimedAction list
-        a_norm = out["action"].cpu()                     # [H, action_target_dim]
+        a_norm = out["action"].detach().cpu()          # [H, action_target_dim]
+        if a_norm.ndim != 2:
+            raise ValueError(f"FastWAM action must be rank 2 [H,D], got {tuple(a_norm.shape)}")
+        if a_norm.shape[0] < self.actions_per_chunk or a_norm.shape[1] < self.n_motors:
+            raise ValueError(
+                "FastWAM action shape is smaller than the requested joint chunk: "
+                f"shape={tuple(a_norm.shape)} chunk={self.actions_per_chunk} motors={self.n_motors}"
+            )
+        if not torch.isfinite(a_norm).all():
+            raise ValueError("FastWAM normalized action contains NaN or Inf")
         a_raw = _action_to_raw(a_norm, self.action_norm, self.n_motors)  # [H, n_motors]
+        if not torch.isfinite(a_raw).all():
+            raise ValueError("FastWAM raw action contains NaN or Inf")
 
         if verbose:
             LOG.info("action z-score [step0]: %s", [round(float(x), 3) for x in a_norm[0].float()])
@@ -591,8 +650,14 @@ class FastWAMServicer(services_pb2_grpc.AsyncInferenceServicer):
 
         K = min(self.actions_per_chunk, a_raw.shape[0])
         dt = 1.0 / float(self.fps)
+        server_send_timestamp = time.time()
         chunk = [
-            TimedAction(timestamp=ts + i * dt, timestep=step + i, action=a_raw[i].clone())
+            TimedAction(
+                timestamp=ts + i * dt,
+                timestep=step + i,
+                action=a_raw[i].clone(),
+                server_send_timestamp=server_send_timestamp,
+            )
             for i in range(K)
         ]
         # ---- always-on diagnostic logging (cheap, helps debug repetitive motion) ----
@@ -646,7 +711,7 @@ def parse_args() -> argparse.Namespace:
 
     ap.add_argument("--action-horizon", type=int, default=32)
     ap.add_argument("--actions-per-chunk", type=int, default=16)
-    ap.add_argument("--fps", type=int, default=15)
+    ap.add_argument("--fps", type=int, default=30)
     ap.add_argument("--num-inference-steps", type=int, default=10)
 
     ap.add_argument("--per-cam-hw", type=int, nargs=2, default=[240, 320],

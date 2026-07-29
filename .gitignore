@@ -252,3 +252,4 @@ manifest.json
 wandb/
 onelogger.err
 onelogger.log
+franka_fastwam_dump/
