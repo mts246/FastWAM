@@ -6,8 +6,8 @@ defaults:
   - _self_
 
 # dataloading
-batch_size: 2
-num_workers: 4
+batch_size: 16
+num_workers: 16
 
 model:
   mot_checkpoint_mixed_attn: false
@@ -20,13 +20,18 @@ learning_rate: 1.0e-5
 num_epochs: 30
 max_steps: null
 log_every: 10
-save_every: 2000
-save_state_every: 12000
-save_latest_state_every: 1000
-eval_every: 200
+save_every: 500
+save_state_every: 5000
+save_latest_state_every: 200
+eval_every: 50
 eval_num_inference_steps: 10
 
 # training
 gradient_accumulation_steps: 1
 weight_decay: 1.0e-2
 resume: /m2v_intern/genghaotian/FastWAM/checkpoints/fastwam_release/step_012000.pt
+# warmup 阶段设 true：仅训练 proprio_encoder + action_encoder + action head，
+# 冻结 video/action DiT 主干，尽量保留 pretrain 能力。warmup 收敛后再改回 false 全量微调。
+warmup_proj_only: false
+# 换了 action space（delta qpos），reset 这三个投影层从头 warmup 适配。
+reset_proj_layers: true

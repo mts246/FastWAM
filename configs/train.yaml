@@ -31,6 +31,12 @@ seed: 42
 max_grad_norm: 1.0
 weight_decay: 0.0
 resume: null
+# warmup_proj_only: True 时冻结 video/action DiT 主干，仅训练与 action space 相关的
+# 投影层（proprio_encoder + action_encoder + action head）。默认 False，行为与旧框架一致。
+warmup_proj_only: false
+# reset_proj_layers: True 时在 resume 加载完 ckpt 后，把上述三个投影层重新随机初始化，
+# 便于在新 action space 上从头 warmup。仅在 warmup_proj_only=True 时生效。默认 False。
+reset_proj_layers: false
 
 # wandb
 wandb:

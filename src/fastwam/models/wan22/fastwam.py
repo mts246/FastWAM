@@ -1118,5 +1118,30 @@ class FastWAM(torch.nn.Module):
             optimizer.load_state_dict(payload["optimizer"])
         return payload
 
+    def reset_action_space_proj_layers(self):
+        """Re-initialize the action-space projection layers so warmup can adapt a
+        new action space from scratch while keeping the resumed DiT backbone:
+          - action_expert.action_encoder  (action input projection)
+          - action_expert.head            (action output projection)
+          - proprio_encoder               (state input projection)
+        Uses the same default init as nn.Linear construction.
+        """
+        dtype = self.torch_dtype
+        reset = []
+        action_expert = getattr(self, "action_expert", None)
+        if action_expert is not None:
+            for name in ("action_encoder", "head"):
+                layer = getattr(action_expert, name, None)
+                if isinstance(layer, nn.Linear):
+                    layer.reset_parameters()
+                    layer.to(dtype)
+                    reset.append(f"action_expert.{name}")
+        if isinstance(self.proprio_encoder, nn.Linear):
+            self.proprio_encoder.reset_parameters()
+            self.proprio_encoder.to(dtype)
+            reset.append("proprio_encoder")
+        logger.warning("Reset action-space projection layers to random init: %s", reset)
+        return reset
+
     def forward(self, *args, **kwargs):
         return self.training_loss(*args, **kwargs)

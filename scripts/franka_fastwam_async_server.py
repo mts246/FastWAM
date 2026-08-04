@@ -62,6 +62,7 @@ import importlib.util
 import logging
 import os
 import pickle
+import re
 import sys
 import threading
 import time
@@ -289,6 +290,51 @@ def _save_unit_tensor(t: torch.Tensor, path: Path) -> None:
     Image.fromarray(arr, mode="RGB").save(path)
 
 
+def _sanitize_checkpoint_tag(checkpoint: str | None, max_segments: int = 4) -> str:
+    """Build a filesystem-safe tag from a checkpoint path to append to the dump dir.
+
+    Uses the last `max_segments` path components (dropping the extension) joined by
+    '_', e.g. ".../<run>/checkpoints/weights/step_012000.pt" ->
+    "<run>_checkpoints_weights_step_012000". Returns "" if checkpoint is falsy.
+    """
+    if not checkpoint:
+        return ""
+    p = Path(str(checkpoint))
+    parts = list(p.with_suffix("").parts)
+    parts = [seg for seg in parts if seg not in ("", "/", ".")]
+    tail = parts[-max_segments:] if len(parts) > max_segments else parts
+    tag = "_".join(tail)
+    return re.sub(r"[^0-9A-Za-z._-]+", "_", tag).strip("_")
+
+
+def _save_video_frames(frames, path: Path, fps: int) -> None:
+    """Save a list of PIL.Image frames as mp4 (via imageio if available) else gif.
+
+    `frames` is the list returned by FastWAM._decode_latents (list[PIL.Image]).
+    """
+    import numpy as _np
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not frames:
+        return
+    try:
+        import imageio.v2 as imageio  # type: ignore
+        mp4_path = path.with_suffix(".mp4")
+        with imageio.get_writer(mp4_path, fps=fps, macro_block_size=1) as writer:
+            for fr in frames:
+                writer.append_data(_np.asarray(fr.convert("RGB")))
+        return
+    except Exception:  # noqa: BLE001 - fall back to gif (PIL-only)
+        gif_path = path.with_suffix(".gif")
+        duration = max(1.0 / float(fps), 0.001)
+        frames[0].save(
+            gif_path,
+            save_all=True,
+            append_images=frames[1:],
+            duration=int(duration * 1000),
+            loop=0,
+        )
+
+
 # ---- servicer -----------------------------------------------------------------
 class FastWAMServicer(services_pb2_grpc.AsyncInferenceServicer):
     def __init__(self, args: argparse.Namespace):
@@ -305,8 +351,12 @@ class FastWAMServicer(services_pb2_grpc.AsyncInferenceServicer):
         )
         self.dump_dir: Path | None = None
         if self.dump_dir_root is not None:
-            # Append a startup timestamp so re-runs do not overwrite previous dumps.
+            # Append a startup timestamp plus a checkpoint tag so re-runs / different
+            # checkpoints do not overwrite each other's dumps.
             run_tag = time.strftime("%Y%m%d_%H%M%S")
+            ckpt_tag = _sanitize_checkpoint_tag(args.checkpoint)
+            if ckpt_tag:
+                run_tag = f"{run_tag}_{ckpt_tag}"
             self.dump_dir_root = self.dump_dir_root / f"run_{run_tag}"
             self.dump_dir_root.mkdir(parents=True, exist_ok=True)
             # Persist server-side launch args once per run, alongside the per-session subdirs.
@@ -359,16 +409,36 @@ class FastWAMServicer(services_pb2_grpc.AsyncInferenceServicer):
         self.action_target_dim = int(merger.get("action_target_dim", 16))
         self.state_target_dim = int(merger.get("state_target_dim", 16))
 
+        # Instantiate action_state_transforms from config (e.g. RelativeJointTransform
+        # for delta qpos). These run *before* normalization in training (forward),
+        # and must be inverted *after* denormalization in inference (backward).
+        self.action_state_transforms = None
+        transforms_cfg = cfg.data.train.processor.get("action_state_transforms", None)
+        if transforms_cfg is not None:
+            self.action_state_transforms = instantiate(transforms_cfg)
+            LOG.info("Loaded action_state_transforms: %s", self.action_state_transforms)
+
         # Detect whether the loaded model needs `num_video_frames` (joint / idm variants).
         # Vanilla fastwam.infer_action does not take this argument; joint / idm do.
         import inspect
         sig = inspect.signature(self.model.infer_action)
         self.needs_num_video_frames = "num_video_frames" in sig.parameters
+        # IMPORTANT: training samples the video by `action_video_freq_ratio` (see
+        # RobotVideoDataset.video_sample_indices = range(0, num_frames, ratio)), so the
+        # video actually fed to the model has T_video = (num_frames-1)//ratio + 1 frames,
+        # NOT num_frames. infer_* must use this sampled count to match training latent_t.
+        self.num_frames = int(cfg.data.train.num_frames)
+        self.action_video_freq_ratio = int(cfg.data.train.get("action_video_freq_ratio", 1))
+        self.num_video_frames_effective = (
+            (self.num_frames - 1) // self.action_video_freq_ratio + 1
+        )
         if self.needs_num_video_frames:
-            self.num_video_frames = int(cfg.data.train.num_frames)
+            self.num_video_frames = self.num_video_frames_effective
             LOG.info(
-                "Model %s takes `num_video_frames`; using %d from cfg.data.train.num_frames.",
+                "Model %s takes `num_video_frames`; using %d "
+                "(= (num_frames=%d - 1)//ratio=%d + 1) to match training video sampling.",
                 type(self.model).__name__, self.num_video_frames,
+                self.num_frames, self.action_video_freq_ratio,
             )
         else:
             self.num_video_frames = None
@@ -388,6 +458,31 @@ class FastWAMServicer(services_pb2_grpc.AsyncInferenceServicer):
         self.fps = int(args.fps)
         self.num_inference_steps = int(args.num_inference_steps)
         self.n_motors = len(self.motor_keys)
+
+        # Optional video dumping: run infer_joint (video+action) instead of infer_action.
+        self.dump_video = bool(args.dump_video)
+        self.dump_video_every = max(int(args.dump_video_every), 1)
+        # The sampled video has an effective framerate of fps / action_video_freq_ratio
+        # (training keeps every `ratio`-th frame). Use it so playback matches real time.
+        effective_video_fps = max(self.fps / max(self.action_video_freq_ratio, 1), 1.0)
+        self.dump_video_fps = (
+            int(args.dump_video_fps) if args.dump_video_fps else int(round(effective_video_fps))
+        )
+        self._get_actions_count = 0
+        # Non-joint (vanilla) models: action still uses infer_action; video is produced
+        # by a SEPARATE infer_joint pass purely for dumping (not used for control).
+        self.dump_video_needs_separate_pass = False
+        if self.dump_video:
+            if self.dump_dir is None:
+                raise ValueError("--dump-video requires --dump-images-dir to be set.")
+            if not hasattr(self.model, "infer_joint"):
+                raise ValueError("--dump-video requires the model to implement `infer_joint`.")
+            self.dump_video_needs_separate_pass = not self.needs_num_video_frames
+            LOG.warning(
+                "--dump-video enabled: running full video diffusion + VAE decode every %d call(s). "
+                "This is significantly slower and intended for debugging only.",
+                self.dump_video_every,
+            )
 
         LOG.info(
             "Ready. cam_keys=%s motor_keys=%s action_horizon=%d actions_per_chunk=%d fps=%d "
@@ -522,6 +617,7 @@ class FastWAMServicer(services_pb2_grpc.AsyncInferenceServicer):
             return services_pb2.Actions(data=b"")
         try:
             chunk = self._predict(obs)
+            self._get_actions_count += 1
             if not chunk:
                 return services_pb2.Actions(data=b"")
             return services_pb2.Actions(data=pickle.dumps(chunk))
@@ -609,8 +705,13 @@ class FastWAMServicer(services_pb2_grpc.AsyncInferenceServicer):
                 img_final, self.dump_dir / f"step_{step:06d}_model_input.png"
             )
 
-        # 3) FastWAM action diffusion
+        # 3) FastWAM action diffusion (optionally joint video+action for dumping)
         t0 = time.perf_counter()
+        want_video = (
+            self.dump_video
+            and self.dump_dir is not None
+            and (self._get_actions_count % self.dump_video_every == 0)
+        )
         infer_kwargs = dict(
             prompt=None,
             input_image=input_image,
@@ -622,7 +723,37 @@ class FastWAMServicer(services_pb2_grpc.AsyncInferenceServicer):
         )
         if self.needs_num_video_frames:
             infer_kwargs["num_video_frames"] = self.num_video_frames
-        out = self.model.infer_action(**infer_kwargs)
+
+        video_frames = None
+        if want_video and not self.dump_video_needs_separate_pass:
+            # Joint model: a single infer_joint yields both action and video.
+            out = self.model.infer_joint(test_action_with_infer_action=False, **infer_kwargs)
+            video_frames = out.get("video", None)
+        elif want_video and self.dump_video_needs_separate_pass:
+            # Vanilla model: action from infer_action (correct mask); video from a
+            # SEPARATE infer_joint pass used purely for visualization (not for control).
+            out = self.model.infer_action(**infer_kwargs)
+            try:
+                video_out = self.model.infer_joint(
+                    test_action_with_infer_action=False,
+                    num_video_frames=self.num_video_frames_effective,
+                    **infer_kwargs,
+                )
+                video_frames = video_out.get("video", None)
+            except Exception as error:  # noqa: BLE001
+                LOG.warning("Video-only infer_joint pass failed: %s", error)
+        else:
+            out = self.model.infer_action(**infer_kwargs)
+
+        if video_frames:
+            try:
+                _save_video_frames(
+                    video_frames,
+                    self.dump_dir / f"step_{step:06d}_video",
+                    fps=self.dump_video_fps,
+                )
+            except Exception as error:  # noqa: BLE001
+                LOG.warning("Failed to save dumped video: %s", error)
         infer_ms = (time.perf_counter() - t0) * 1000.0
 
         # 4) inverse-normalize, slice n_motors, build TimedAction list
@@ -639,6 +770,20 @@ class FastWAMServicer(services_pb2_grpc.AsyncInferenceServicer):
         a_raw = _action_to_raw(a_norm, self.action_norm, self.n_motors)  # [H, n_motors]
         if not torch.isfinite(a_raw).all():
             raise ValueError("FastWAM raw action contains NaN or Inf")
+
+        # Inverse action_state_transforms (e.g. RelativeJointTransform.backward:
+        # action_delta + state[:1] -> absolute action). Matches training postprocess
+        # order: merger.backward -> normalizer.backward -> transform.backward.
+        if self.action_state_transforms is not None:
+            batch = {
+                "action": {"default": a_raw.unsqueeze(0)},          # [1, H, n_motors]
+                "state": {"default": state_raw.unsqueeze(0).unsqueeze(0)},  # [1, 1, n_motors]
+            }
+            for trans in reversed(self.action_state_transforms):
+                batch = trans.backward(batch)
+            a_raw = batch["action"]["default"][0]                   # [H, n_motors]
+            if not torch.isfinite(a_raw).all():
+                raise ValueError("FastWAM action contains NaN/Inf after transform backward")
 
         if verbose:
             LOG.info("action z-score [step0]: %s", [round(float(x), 3) for x in a_norm[0].float()])
@@ -735,6 +880,17 @@ def parse_args() -> argparse.Namespace:
                     help="If set, on EVERY inference call save raw per-cam, post-concat and "
                          "final model input PNGs under this directory. Files are grouped under "
                          "<dir>/run_<startup_ts>/session_NNN/ (rotated per client session).")
+    ap.add_argument("--dump-video", action="store_true",
+                    help="If set, generate and save the model's video as an mp4/gif under the "
+                         "dump dir. Works for joint models (video comes from the same infer_joint "
+                         "call) and vanilla models (a SEPARATE infer_joint pass, not used for "
+                         "control). Requires --dump-images-dir. NOTE: runs full video diffusion + "
+                         "VAE decode, MUCH slower — debug only.")
+    ap.add_argument("--dump-video-every", type=int, default=1,
+                    help="Only save/generate video every N GetActions calls (default 1 = every call). "
+                         "Higher values reduce the latency impact of --dump-video.")
+    ap.add_argument("--dump-video-fps", type=int, default=None,
+                    help="FPS for the saved video (default: server --fps).")
     return ap.parse_args()
 
 

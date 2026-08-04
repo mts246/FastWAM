@@ -50,6 +50,15 @@ class Wan22Trainer:
         self.seed = int(cfg.seed)
         
         self.resume = cfg.resume
+        # Warmup mode: freeze video/action DiT backbone, only train the input/output
+        # projection layers tied to the (new) action space:
+        #   proprio_encoder + action_expert.action_encoder + action_expert.head
+        # Defaults to False -> behaviour identical to the previous framework.
+        self.warmup_proj_only = bool(cfg.get("warmup_proj_only", False))
+        # reset_proj_layers: True 时在 resume 加载完 ckpt 后，把与 action space 相关的
+        # 三个投影层（action_encoder + head + proprio_encoder）重新随机初始化，
+        # 便于在新 action space 上从头 warmup。默认 False，行为与旧框架一致。
+        self.reset_proj_layers = bool(cfg.get("reset_proj_layers", False))
         self.mixed_precision = str(cfg.mixed_precision).strip().lower()
         if self.mixed_precision not in {"no", "fp16", "bf16"}:
             raise ValueError(
@@ -80,14 +89,15 @@ class Wan22Trainer:
         self._assert_dataset_length_consistent(self.train_dataset, "train_dataset")
         if self.val_dataset is not None:
             self._assert_dataset_length_consistent(self.val_dataset, "val_dataset")
-
+        #import ipdb
+        #ipdb.set_trace()
         # Freeze non-trainable modules before optimizer/deepspeed initialization.
         # This keeps DiT (+ optional proprio encoder) as trainable when ZeRO builds optimizer state.
-        self._apply_dit_only_train_mode(self.model)
-        trainable_params = list(self.model.dit.parameters())
-        proprio_encoder = getattr(self.model, "proprio_encoder", None)
-        if proprio_encoder is not None:
-            trainable_params.extend(list(proprio_encoder.parameters()))
+        self._apply_train_mode(self.model)
+        # Load .pt weight-only checkpoint BEFORE optimizer/ZeRO init, so optimizer
+        # state is built against the resumed weights (matches tujiahang's flow).
+        self._load_weight_init_before_prepare()
+        trainable_params = self._collect_trainable_params(self.model)
         self.optimizer = torch.optim.AdamW(
             trainable_params,
             lr=self.learning_rate,
@@ -125,7 +135,9 @@ class Wan22Trainer:
         self.optimizer.zero_grad(set_to_none=True)
         self.wandb_run = None
         self._init_wandb()
-        self._resume_or_load_checkpoint()
+        # NOTE: weight-only .pt loading moved to _load_weight_init_before_prepare()
+        # (before optimizer/ZeRO init). Only full-state directory resume remains here.
+        self._resume_training_state_after_prepare()
 
         val_size = len(self.val_dataset) if self.val_dataset is not None else len(self.train_dataset)
         logger.info("Train/val dataset size: %d/%d", len(self.train_dataset), val_size)
@@ -273,6 +285,41 @@ class Wan22Trainer:
         eta_m, eta_s = divmod(eta_rem, 60)
         return f"{eta_h:02d}:{eta_m:02d}:{eta_s:02d}", steps_per_sec
 
+    def _load_weight_init_before_prepare(self):
+        """Load .pt weight-only checkpoint BEFORE accelerator.prepare() / optimizer init,
+        so ZeRO optimizer state is built against the resumed weights. Only .pt files are
+        handled here; full-state directory resume is deferred to _resume_training_state_after_prepare().
+        """
+        resume = self.resume
+        if not resume:
+            return
+        resume_path = Path(str(resume))
+        if resume_path.is_dir():
+            # Directory resume handled after prepare().
+            return
+        if not resume_path.exists():
+            raise FileNotFoundError(f"Resume checkpoint not found: {resume}")
+        logger.info("Loading weight checkpoint before prepare: %s", resume)
+        self.model.load_checkpoint(str(resume_path), optimizer=None)
+        logger.warning("Loaded .pt weights before prepare; optimizer/scheduler/step start from zero.")
+        self._maybe_reset_proj_layers()
+
+    def _resume_training_state_after_prepare(self):
+        """Resume full training state (optimizer/scheduler/dataloader progress) from a
+        state directory after accelerator.prepare(). Weight-only .pt resume was already
+        handled in _load_weight_init_before_prepare().
+        """
+        resume = self.resume
+        if not resume:
+            return
+        resume_path = Path(str(resume))
+        if not resume_path.is_dir():
+            # .pt case already handled before prepare().
+            return
+        logger.info("Resuming full training state from directory: %s", resume)
+        self.load_training_state(str(resume_path))
+
+    # Legacy entry point kept for reference; superseded by the two methods above.
     def _resume_or_load_checkpoint(self):
         resume = self.resume
         if not resume:
@@ -287,12 +334,82 @@ class Wan22Trainer:
         logger.info("Loading weight checkpoint only: %s", resume)
         self.accelerator.unwrap_model(self.model).load_checkpoint(str(resume_path), optimizer=None)
         logger.warning("Loaded .pt weights only; optimizer/scheduler/step were not restored under ZeRO2.")
+        self._maybe_reset_proj_layers()
+
+    def _maybe_reset_proj_layers(self):
+        if not self.reset_proj_layers:
+            return
+        if not self.warmup_proj_only:
+            logger.warning(
+                "reset_proj_layers=True is ignored because warmup_proj_only=False; "
+                "projection layers are only reset in warmup mode."
+            )
+            return
+        model = self.accelerator.unwrap_model(self.model)
+        if not hasattr(model, "reset_action_space_proj_layers"):
+            raise AttributeError(
+                "reset_proj_layers=True but model lacks `reset_action_space_proj_layers`."
+            )
+        model.reset_action_space_proj_layers()
 
     def _set_dit_only_train_mode(self):
         # Match DiffSynth's freeze_except("dit"): only DiT stays trainable/in-train-mode.
-        logger.info("Setting DiT to train mode and freezing other model components.")
+        # In warmup_proj_only mode, only the action-space projection layers are trained.
         model = self.accelerator.unwrap_model(self.model)
-        self._apply_dit_only_train_mode(model)
+        self._apply_train_mode(model)
+
+    def _apply_train_mode(self, model):
+        if self.warmup_proj_only:
+            logger.info(
+                "Warmup mode: freezing video/action DiT backbone; training only "
+                "proprio_encoder + action_encoder + action head."
+            )
+            self._apply_proj_only_train_mode(model)
+        else:
+            logger.info("Setting DiT to train mode and freezing other model components.")
+            self._apply_dit_only_train_mode(model)
+
+    def _collect_trainable_params(self, model):
+        if self.warmup_proj_only:
+            return self._proj_only_params(model)
+        trainable_params = list(model.dit.parameters())
+        proprio_encoder = getattr(model, "proprio_encoder", None)
+        if proprio_encoder is not None:
+            trainable_params.extend(list(proprio_encoder.parameters()))
+        return trainable_params
+
+    @staticmethod
+    def _proj_only_modules(model):
+        """Return the action-space projection modules to train during warmup:
+        proprio_encoder, action_expert.action_encoder, action_expert.head.
+        """
+        modules = []
+        proprio_encoder = getattr(model, "proprio_encoder", None)
+        if proprio_encoder is not None:
+            modules.append(proprio_encoder)
+        action_expert = getattr(model, "action_expert", None)
+        if action_expert is None:
+            raise AttributeError(
+                "warmup_proj_only requires `model.action_expert`; not found on this model."
+            )
+        modules.append(action_expert.action_encoder)
+        modules.append(action_expert.head)
+        return modules
+
+    @classmethod
+    def _proj_only_params(cls, model):
+        params = []
+        for m in cls._proj_only_modules(model):
+            params.extend(list(m.parameters()))
+        return params
+
+    @classmethod
+    def _apply_proj_only_train_mode(cls, model):
+        model.eval()
+        model.requires_grad_(False)
+        for m in cls._proj_only_modules(model):
+            m.train()
+            m.requires_grad_(True)
 
     @staticmethod
     def _apply_dit_only_train_mode(model):
