@@ -1097,23 +1097,64 @@ class FastWAM(torch.nn.Module):
             payload["optimizer"] = optimizer.state_dict()
         torch.save(payload, path)
 
-    def load_checkpoint(self, path, optimizer=None):
+    def load_checkpoint(
+        self,
+        path,
+        optimizer=None,
+        skip_prefixes: Sequence[str] = (),
+        *,
+        strict: bool = False,
+    ):
         payload = torch.load(path, map_location="cpu")
+        skip_prefixes = tuple(skip_prefixes or ())
+        if any(not isinstance(prefix, str) or not prefix for prefix in skip_prefixes):
+            raise ValueError("skip_prefixes must contain non-empty strings.")
+        if strict and skip_prefixes:
+            raise ValueError("strict checkpoint loading cannot be combined with skip_prefixes.")
+
+        matched_prefixes = set()
+        skipped_keys = []
+
+        def filter_state(group, state):
+            filtered = {}
+            for key, value in state.items():
+                full_key = f"{group}.{key}"
+                matches = [prefix for prefix in skip_prefixes if full_key.startswith(prefix)]
+                if matches:
+                    matched_prefixes.update(matches)
+                    skipped_keys.append(full_key)
+                else:
+                    filtered[key] = value
+            return filtered
+
         if "mot" in payload:
-            self.mot.load_state_dict(payload["mot"], strict=False)
+            self.mot.load_state_dict(
+                filter_state("mot", payload["mot"]),
+                strict=bool(strict),
+            )
         elif "dit" in payload:
             logger.warning("Loading legacy `dit` checkpoint into video expert only.")
-            self.video_expert.load_state_dict(payload["dit"], strict=False)
+            self.video_expert.load_state_dict(
+                filter_state("dit", payload["dit"]),
+                strict=bool(strict),
+            )
         else:
             raise ValueError(f"Checkpoint missing both `mot` and `dit` keys: {path}")
         if self.proprio_encoder is not None:
             if "proprio_encoder" in payload:
-                self.proprio_encoder.load_state_dict(payload["proprio_encoder"], strict=True)
+                self.proprio_encoder.load_state_dict(payload["proprio_encoder"], strict=strict)
             else:
                 logger.warning("Checkpoint has no `proprio_encoder` weights; keeping current `proprio_encoder` params.")
         elif "proprio_encoder" in payload:
             logger.warning("Checkpoint contains `proprio_encoder` weights but current model has `proprio_dim=None`; ignoring.")
 
+        if skipped_keys:
+            logger.info(
+                "load_checkpoint skipped %d keys matching %d skip prefix(es): %s",
+                len(skipped_keys),
+                len(matched_prefixes),
+                sorted(matched_prefixes),
+            )
         if optimizer is not None and "optimizer" in payload:
             optimizer.load_state_dict(payload["optimizer"])
         return payload

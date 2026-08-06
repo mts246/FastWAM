@@ -384,8 +384,31 @@ class FastWAMServicer(services_pb2_grpc.AsyncInferenceServicer):
         LOG.info("Instantiating model on %s ...", self.device)
         self.model = instantiate(cfg.model, model_dtype=torch.bfloat16, device=str(self.device))
 
-        LOG.info("Loading weights: %s", args.checkpoint)
-        self.model.load_checkpoint(args.checkpoint)
+        ckpt_path = Path(args.checkpoint)
+        lineage_file = ckpt_path / "fastwam_lineage.json" if ckpt_path.is_dir() else None
+        is_adapter = ckpt_path.is_dir() and lineage_file.exists()
+
+        if is_adapter:
+            # LoRA adapter: load base weights first, then wrap with PEFT adapter.
+            import json as _json
+            from src.fastwam.peft_utils import is_peft_model, unwrap_fastwam_model
+            lineage = _json.loads(lineage_file.read_text())
+            base_ckpt = lineage.get("base_checkpoint")
+            if not base_ckpt or not Path(base_ckpt).is_file():
+                raise FileNotFoundError(
+                    f"LoRA lineage 'base_checkpoint' not found: {base_ckpt}")
+            LOG.info("Loading LoRA base weights: %s", base_ckpt)
+            self.model.load_checkpoint(base_ckpt)
+            LOG.info("Loading LoRA adapter: %s", ckpt_path)
+            from peft import PeftModel
+            self.model = PeftModel.from_pretrained(self.model, str(ckpt_path))
+            # Merge adapter into base for zero-overhead inference (no extra matmul).
+            self.model = self.model.merge_and_unload()
+            LOG.info("LoRA adapter merged into base weights for inference.")
+        else:
+            # Full weights: load .pt directly.
+            LOG.info("Loading weights: %s", args.checkpoint)
+            self.model.load_checkpoint(args.checkpoint)
         self.model.eval()
 
         LOG.info("Loading dataset stats: %s", args.stats)
@@ -842,7 +865,8 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--run-config", required=True,
                     help="Path to runs/frank3_finetune/<RUN>/config.yaml saved by trainer")
     ap.add_argument("--checkpoint", required=True,
-                    help="Weight-only ckpt (runs/.../checkpoints/weights/step_NNNNNN.pt)")
+                    help="Full weights .pt (runs/.../checkpoints/weights/step_NNNNNN.pt) "
+                         "or LoRA adapter dir (runs/.../checkpoints/adapters/step_NNNNNN/)")
     ap.add_argument("--stats", required=True, help="runs/.../dataset_stats.json")
     ap.add_argument("--text-cache", required=True,
                     help="text_embedding_cache_dir from training (e.g. data/text_embeds_cache/frank3)")

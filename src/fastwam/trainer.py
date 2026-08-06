@@ -10,7 +10,7 @@ import time
 import numpy as np
 import torch
 from accelerate import Accelerator
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 from PIL import Image
 from torch.optim.lr_scheduler import ConstantLR, CosineAnnealingLR, LinearLR, SequentialLR
 from torch.utils.data import DataLoader
@@ -21,6 +21,13 @@ from .utils.pytorch_utils import set_global_seed
 from .utils.samplers import ResumableEpochSampler
 from .utils.video_io import save_mp4
 from .utils.video_metrics import pil_frames_to_video_tensor, video_psnr, video_ssim
+from .peft_utils import (
+    configure_finetuning,
+    apply_finetune_train_mode,
+    is_peft_model,
+    unwrap_fastwam_model,
+    trainable_parameter_summary,
+)
 
 logger = get_logger(__name__)
 
@@ -50,6 +57,19 @@ class Wan22Trainer:
         self.seed = int(cfg.seed)
         
         self.resume = cfg.resume
+        # finetune config: 支持 full / lora / frozen 三种 dit_mode。
+        # 不配 finetune 块时默认 full（等价旧行为），保持向后兼容。
+        self.finetune_cfg = cfg.get("finetune")
+        if self.finetune_cfg is None:
+            self.finetune_cfg = OmegaConf.create({
+                "stage": "joint",
+                "dit_mode": "full",
+                "train_action_encoder": True,
+                "train_action_head": True,
+                "train_proprio_encoder": True,
+                "loss": {"lambda_video": 1.0, "lambda_action": 1.0},
+                "lora": None,
+            })
         # Warmup mode: freeze video/action DiT backbone, only train the input/output
         # projection layers tied to the (new) action space:
         #   proprio_encoder + action_expert.action_encoder + action_expert.head
@@ -97,7 +117,22 @@ class Wan22Trainer:
         # Load .pt weight-only checkpoint BEFORE optimizer/ZeRO init, so optimizer
         # state is built against the resumed weights (matches tujiahang's flow).
         self._load_weight_init_before_prepare()
-        trainable_params = self._collect_trainable_params(self.model)
+        # PEFT wrap (LoRA) MUST happen after weight load and BEFORE optimizer/ZeRO init:
+        # - after load: checkpoint keys map to base_layer correctly
+        # - before optimizer: LoRA adapter params are included in trainable set
+        self.model = configure_finetuning(self.model, self.finetune_cfg)
+        trainable_params = [p for p in self.model.parameters() if p.requires_grad]
+        if not trainable_params:
+            raise ValueError("Finetune configuration produced no trainable parameters.")
+        _ps = trainable_parameter_summary(self.model)
+        logger.info(
+            "Finetune topology: stage=%s dit_mode=%s trainable=%d total=%d ratio=%.6f",
+            self.finetune_cfg.get("stage", "joint"),
+            self.finetune_cfg.get("dit_mode", "full"),
+            int(_ps["trainable_params"]),
+            int(_ps["total_params"]),
+            float(_ps["trainable_ratio"]),
+        )
         self.optimizer = torch.optim.AdamW(
             trainable_params,
             lr=self.learning_rate,
@@ -121,12 +156,14 @@ class Wan22Trainer:
         self.checkpoint_root = os.path.join(self.output_dir, "checkpoints")
         self.weights_dir = os.path.join(self.checkpoint_root, "weights")
         self.state_dir = os.path.join(self.checkpoint_root, "state")
+        self.adapters_dir = os.path.join(self.checkpoint_root, "adapters")
         self.eval_dir = os.path.join(self.output_dir, "eval")
 
         ensure_dir(self.output_dir)
         ensure_dir(self.checkpoint_root)
         ensure_dir(self.weights_dir)
         ensure_dir(self.state_dir)
+        ensure_dir(self.adapters_dir)
         ensure_dir(self.eval_dir)
 
         self.model, self.optimizer, self.train_loader, self.scheduler = self.accelerator.prepare(
@@ -299,8 +336,19 @@ class Wan22Trainer:
             return
         if not resume_path.exists():
             raise FileNotFoundError(f"Resume checkpoint not found: {resume}")
-        logger.info("Loading weight checkpoint before prepare: %s", resume)
-        self.model.load_checkpoint(str(resume_path), optimizer=None)
+        # LoRA joint stage: base weights must fully match (strict=True) so the adapter
+        # trains on top of a complete base. skip_prefixes allow heterogeneous transfer.
+        weight_init_skip_prefixes = tuple(self.cfg.get("weight_init_skip_prefixes", []) or [])
+        strict = bool(self.finetune_cfg.get("dit_mode") == "lora"
+                      and self.finetune_cfg.get("stage") == "joint"
+                      and not weight_init_skip_prefixes)
+        logger.info("Loading weight checkpoint before prepare: %s (strict=%s)", resume, strict)
+        self.model.load_checkpoint(
+            str(resume_path),
+            optimizer=None,
+            skip_prefixes=weight_init_skip_prefixes,
+            strict=strict,
+        )
         logger.warning("Loaded .pt weights before prepare; optimizer/scheduler/step start from zero.")
         self._maybe_reset_proj_layers()
 
@@ -355,8 +403,12 @@ class Wan22Trainer:
     def _set_dit_only_train_mode(self):
         # Match DiffSynth's freeze_except("dit"): only DiT stays trainable/in-train-mode.
         # In warmup_proj_only mode, only the action-space projection layers are trained.
+        # With finetune block, apply_finetune_train_mode handles full/lora/frozen modes.
         model = self.accelerator.unwrap_model(self.model)
-        self._apply_train_mode(model)
+        if self.warmup_proj_only:
+            self._apply_train_mode(model)
+        else:
+            apply_finetune_train_mode(model, self.finetune_cfg)
 
     def _apply_train_mode(self, model):
         if self.warmup_proj_only:
@@ -694,9 +746,37 @@ class Wan22Trainer:
 
     def _save_weights_checkpoint(self, step_tag: str):
         model = self.accelerator.unwrap_model(self.model)
+        if is_peft_model(model):
+            raise RuntimeError("PEFT models must be saved as adapters, not native unmerged weights.")
         ckpt_path = os.path.join(self.weights_dir, f"{step_tag}.pt")
         model.save_checkpoint(ckpt_path, optimizer=None, step=self.global_step)
         return ckpt_path
+
+    def _save_adapter_checkpoint(self, step_tag: str):
+        """Save only the LoRA adapter (small) + lineage metadata, not the 5B base."""
+        import hashlib
+        model = self.accelerator.unwrap_model(self.model)
+        if not is_peft_model(model):
+            raise RuntimeError("Adapter checkpoint saving requires a PeftModel.")
+        zero_stage = self.accelerator.state.deepspeed_plugin.deepspeed_config.get(
+            "zero_optimization", {}).get("stage", "unknown")
+        if str(zero_stage) == "3":
+            raise RuntimeError(
+                "LoRA adapter saving supports ZeRO-1/2 only, not ZeRO-3 sharded parameters.")
+        adapter_path = os.path.join(self.adapters_dir, step_tag)
+        ensure_dir(adapter_path)
+        if self.accelerator.is_main_process:
+            model.save_pretrained(adapter_path, safe_serialization=True, is_main_process=True)
+            lineage = {
+                "schema_version": 1,
+                "adapter_step": int(self.global_step),
+                "base_checkpoint": str(Path(str(self.resume)).resolve()),
+                "finetune": OmegaConf.to_container(self.finetune_cfg, resolve=True)
+                             if hasattr(self.finetune_cfg, "get") else dict(self.finetune_cfg),
+            }
+            with open(os.path.join(adapter_path, "fastwam_lineage.json"), "w", encoding="utf-8") as h:
+                json.dump(lineage, h, ensure_ascii=True, indent=2)
+        return adapter_path
 
     def _save_trainer_state(self, state_path: str):
         state_file = os.path.join(state_path, "trainer_state.json")
@@ -712,11 +792,16 @@ class Wan22Trainer:
         step_tag = f"step_{self.global_step:06d}"
 
         ckpt_path = None
+        adapter_path = None
         state_path = None
 
         if save_weights:
             self.accelerator.wait_for_everyone()
-            if self.accelerator.is_main_process:
+            model = self.accelerator.unwrap_model(self.model)
+            if is_peft_model(model):
+                # LoRA: save small adapter + lineage, not the 5B base
+                adapter_path = self._save_adapter_checkpoint(step_tag=step_tag)
+            elif self.accelerator.is_main_process:
                 ckpt_path = self._save_weights_checkpoint(step_tag=step_tag)
             self.accelerator.wait_for_everyone()
 
@@ -728,7 +813,7 @@ class Wan22Trainer:
                 self._save_trainer_state(state_path)
             self.accelerator.wait_for_everyone()
 
-        return {"weights_path": ckpt_path, "state_path": state_path}
+        return {"weights_path": ckpt_path, "adapter_path": adapter_path, "state_path": state_path}
 
     def load_training_state(self, state_dir: str):
         self.accelerator.load_state(input_dir=state_dir)
