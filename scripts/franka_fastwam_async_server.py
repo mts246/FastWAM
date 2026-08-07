@@ -391,7 +391,7 @@ class FastWAMServicer(services_pb2_grpc.AsyncInferenceServicer):
         if is_adapter:
             # LoRA adapter: load base weights first, then wrap with PEFT adapter.
             import json as _json
-            from src.fastwam.peft_utils import is_peft_model, unwrap_fastwam_model
+            from fastwam.peft_utils import is_peft_model, unwrap_fastwam_model
             lineage = _json.loads(lineage_file.read_text())
             base_ckpt = lineage.get("base_checkpoint")
             if not base_ckpt or not Path(base_ckpt).is_file():
@@ -466,12 +466,25 @@ class FastWAMServicer(services_pb2_grpc.AsyncInferenceServicer):
         else:
             self.num_video_frames = None
 
-        LOG.info("Loading text embedding cache for prompt: %r", args.prompt)
-        prompt_str = DEFAULT_PROMPT_TEMPLATE.format(task=args.prompt)
-        LOG.info("  resolved prompt: %r", prompt_str)
-        ctx, mask = _load_text_context(args.text_cache, prompt_str, context_len=128)
-        self.context = ctx.to(self.device, dtype=torch.bfloat16).unsqueeze(0)  # [1, L, D]
-        self.context_mask = mask.to(self.device).unsqueeze(0)                   # [1, L]
+        # Pre-load text embeddings for ALL prompts (support multi-task inference).
+        # --prompt accepts one or more task strings; each is resolved with the
+        # training-time DEFAULT_PROMPT_TEMPLATE and loaded from the text cache.
+        # At inference time, the client's per-observation "task" field selects which
+        # context to use, so one server can serve multiple tasks without restart.
+        self.prompt_contexts: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        prompts = list(args.prompt)
+        LOG.info("Loading text embedding cache for %d prompt(s): %s", len(prompts), prompts)
+        for p in prompts:
+            prompt_str = DEFAULT_PROMPT_TEMPLATE.format(task=p)
+            LOG.info("  resolved prompt: %r", prompt_str)
+            ctx, mask = _load_text_context(args.text_cache, prompt_str, context_len=128)
+            self.prompt_contexts[p] = (
+                ctx.to(self.device, dtype=torch.bfloat16).unsqueeze(0),  # [1, L, D]
+                mask.to(self.device).unsqueeze(0),                        # [1, L]
+            )
+        # Default context = first prompt (used before client sends a task field).
+        self._active_prompt = prompts[0]
+        self.context, self.context_mask = self.prompt_contexts[self._active_prompt]
 
         self.per_cam_hw = tuple(args.per_cam_hw)
         self.cam_keys = list(args.cam_keys)
@@ -671,6 +684,23 @@ class FastWAMServicer(services_pb2_grpc.AsyncInferenceServicer):
                 f"Motor key {e} missing from observation; got keys={list(raw)}"
             ) from None
         state_raw = torch.tensor(vec, dtype=torch.float32)
+
+        # 1b) task: switch text context if the client sent a "task" field matching a
+        # known prompt. Falls back to the default (first) prompt if unknown/absent.
+        obs_task = raw.get("task", None)
+        if obs_task:
+            if obs_task in self.prompt_contexts:
+                if obs_task != self._active_prompt:
+                    self._active_prompt = obs_task
+                    self.context, self.context_mask = self.prompt_contexts[obs_task]
+                    LOG.info("Prompt matched: switched to %r", obs_task)
+                else:
+                    LOG.info("Prompt matched (already active): %r", obs_task)
+            else:
+                LOG.warning(
+                    "Client task %r does not match any pre-loaded prompt %s; "
+                    "using default %r. Fix client --task to match dataset tasks.jsonl exactly.",
+                    obs_task, list(self.prompt_contexts.keys()), self._active_prompt)
         proprio = _state_to_proprio(state_raw, self.state_norm, self.state_target_dim).to(
             self.device, dtype=torch.bfloat16
         )
@@ -870,10 +900,10 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--stats", required=True, help="runs/.../dataset_stats.json")
     ap.add_argument("--text-cache", required=True,
                     help="text_embedding_cache_dir from training (e.g. data/text_embeds_cache/frank3)")
-    ap.add_argument("--prompt", required=True,
-                    help="Task instruction (raw `task` string from your dataset's meta/tasks.jsonl); "
-                         "the server wraps it with the training-time DEFAULT_PROMPT_TEMPLATE before "
-                         "hashing the text-embedding cache key.")
+    ap.add_argument("--prompt", required=True, nargs="+",
+                    help="One or more task instructions (raw `task` strings from your dataset's "
+                         "meta/tasks.jsonl). The server pre-loads embeddings for all of them and "
+                         "switches at inference time based on the client's per-observation `task` field.")
 
     ap.add_argument("--port", type=int, default=15173)
     ap.add_argument("--device", default="cuda:0")

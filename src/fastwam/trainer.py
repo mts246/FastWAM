@@ -52,6 +52,7 @@ class Wan22Trainer:
         self.save_latest_state_every = int(cfg.get("save_latest_state_every", 0))
         self.eval_every = int(cfg.eval_every)
         self.eval_num_inference_steps = int(cfg.eval_num_inference_steps)
+        self.eval_num_samples = int(cfg.get("eval_num_samples", 1))
         self.gradient_accumulation_steps = int(cfg.gradient_accumulation_steps)
         self.max_grad_norm = float(cfg.max_grad_norm)
         self.seed = int(cfg.seed)
@@ -554,28 +555,21 @@ class Wan22Trainer:
         }
 
     @torch.no_grad()
-    def evaluate(self):
-        if self.val_dataset is None:
-            return None
-
+    def _eval_single_sample(self, sample, save_video: bool = False) -> tuple[torch.Tensor, str | None]:
+        """Run eval (loss + rollout + VAE recon) on one sample; return metrics tensor
+        and optionally the stitched video path. Metrics order matches the gather layout:
+        [val_loss, psnr_rg, ssim_rg, psnr_rd, ssim_rd, psnr_dg, ssim_dg, action_l2, action_l1]."""
         model = self.accelerator.unwrap_model(self.model)
-        was_dit_training = model.dit.training
-        model.eval()
-
-        # eval_index = (self.global_step + self.accelerator.process_index) % len(self.val_dataset)
-        rng = torch.Generator(device="cpu").manual_seed(self.global_step + self.accelerator.process_index)
-        eval_index = torch.randint(0, len(self.val_dataset), (1,), generator=rng).item()
-        sample = self._to_batched_eval_sample(self.val_dataset[eval_index])
 
         # 1. training loss
         with self.accelerator.autocast():
             val_loss, _ = model.training_loss(sample)
             val_loss = val_loss.float().item()
-        
+
         prompt = sample["prompt"][0]
-        video0 = sample["video"][0] # Tensor [3, T, H, W] in (-1, 1)
+        video0 = sample["video"][0]
         action = sample["action"][0] if "action" in sample and sample["action"] is not None else None
-        proprio = sample["proprio"][0, 0] if "proprio" in sample and sample["proprio"] is not None else None # from [1, T, d] to [d]
+        proprio = sample["proprio"][0, 0] if "proprio" in sample and sample["proprio"] is not None else None
         input_image = video0[:, 0].unsqueeze(0)
         _, num_frames, _, _ = video0.shape
 
@@ -591,6 +585,7 @@ class Wan22Trainer:
             "num_inference_steps": self.eval_num_inference_steps,
             "seed": 42,
             "tiled": False,
+            "test_action_with_infer_action": False,
         }
         if sample["context"] is not None:
             infer_kwargs["prompt"] = None
@@ -599,10 +594,8 @@ class Wan22Trainer:
         else:
             infer_kwargs["prompt"] = prompt
 
-        pred = model.infer(
-            **infer_kwargs,
-        )
-        
+        pred = model.infer(**infer_kwargs)
+
         pred_video = pred["video"]
         pred_action = pred.get("action", None)
 
@@ -623,8 +616,8 @@ class Wan22Trainer:
         if action is not None and pred_action is not None:
             if sample["proprio"] is None:
                 raise ValueError("Eval sample must contain `proprio` for action denormalization.")
-            proprio = sample["proprio"].detach().to(device="cpu", dtype=torch.float32)
-            
+            proprio_full = sample["proprio"].detach().to(device="cpu", dtype=torch.float32)
+
             processor = self.val_dataset.lerobot_dataset.processor
 
             denorm_actions = {}
@@ -645,7 +638,7 @@ class Wan22Trainer:
 
                 batch = {
                     "action": action_btd,
-                    "state": proprio,
+                    "state": proprio_full,
                 }
                 batch = processor.action_state_merger.backward(batch)
                 batch = processor.normalizer.backward(batch)
@@ -690,20 +683,22 @@ class Wan22Trainer:
         psnr_rollout_vs_decode = video_psnr(pred=pred_video_tensor, target=vae_video_tensor)
         ssim_rollout_vs_decode = video_ssim(pred=pred_video_tensor, target=vae_video_tensor)
 
-        stitched_video_tensor = torch.cat(
-            [pred_video_tensor, vae_video_tensor, gt_video_tensor],
-            dim=2,
-        ).contiguous()
-        stitched_frames = []
-        for t in range(stitched_video_tensor.shape[1]):
-            frame = (stitched_video_tensor[:, t].permute(1, 2, 0).clamp(0.0, 1.0).numpy() * 255.0).astype(np.uint8)
-            stitched_frames.append(Image.fromarray(frame))
+        video_path = None
+        if save_video:
+            stitched_video_tensor = torch.cat(
+                [pred_video_tensor, vae_video_tensor, gt_video_tensor],
+                dim=2,
+            ).contiguous()
+            stitched_frames = []
+            for t in range(stitched_video_tensor.shape[1]):
+                frame = (stitched_video_tensor[:, t].permute(1, 2, 0).clamp(0.0, 1.0).numpy() * 255.0).astype(np.uint8)
+                stitched_frames.append(Image.fromarray(frame))
 
-        video_path = os.path.join(
-            self.eval_dir,
-            f"step_{self.global_step:06d}_rank_{self.accelerator.process_index:03d}.mp4",
-        )
-        save_mp4(stitched_frames, video_path, fps=8)
+            video_path = os.path.join(
+                self.eval_dir,
+                f"step_{self.global_step:06d}_rank_{self.accelerator.process_index:03d}.mp4",
+            )
+            save_mp4(stitched_frames, video_path, fps=8)
 
         local_metrics = torch.tensor(
             [
@@ -719,11 +714,40 @@ class Wan22Trainer:
             ],
             device=self.accelerator.device,
             dtype=torch.float32,
-        ).unsqueeze(0)
+        )
+        return local_metrics, video_path, (action_l1 is not None)
+
+    @torch.no_grad()
+    def evaluate(self):
+        if self.val_dataset is None:
+            return None
+
+        model = self.accelerator.unwrap_model(self.model)
+        was_dit_training = model.dit.training
+        model.eval()
+
+        n_samples = max(int(self.eval_num_samples), 1)
+        rng = torch.Generator(device="cpu").manual_seed(self.global_step + self.accelerator.process_index)
+        eval_indices = torch.randint(0, len(self.val_dataset), (n_samples,), generator=rng).tolist()
+
+        all_metrics = []
+        has_action = None
+        saved_video_path = None
+        for i, idx in enumerate(eval_indices):
+            sample = self._to_batched_eval_sample(self.val_dataset[idx])
+            # Only save the stitched video for the first sample to avoid N mp4 dumps.
+            metrics, video_path, sample_has_action = self._eval_single_sample(sample, save_video=(i == 0))
+            all_metrics.append(metrics)
+            if has_action is None:
+                has_action = sample_has_action
+            if i == 0:
+                saved_video_path = video_path
+
+        local_metrics = torch.stack(all_metrics).mean(dim=0, keepdim=True)  # [1, 9]
         gathered_metrics = self.accelerator.gather_for_metrics(local_metrics)
         mean_metrics = gathered_metrics[:, :7].mean(dim=0)
-        action_l2_mean = gathered_metrics[:, 7].mean().item() if action_l2 is not None else None
-        action_l1_mean = gathered_metrics[:, 8].mean().item() if action_l1 is not None else None
+        action_l2_mean = gathered_metrics[:, 7].mean().item() if has_action else None
+        action_l1_mean = gathered_metrics[:, 8].mean().item() if has_action else None
 
         if was_dit_training:
             self._set_dit_only_train_mode()
@@ -736,7 +760,7 @@ class Wan22Trainer:
             "ssim_rd": float(mean_metrics[4].item()),
             "psnr_dg": float(mean_metrics[5].item()),
             "ssim_dg": float(mean_metrics[6].item()),
-            "video_path": video_path,
+            "video_path": saved_video_path,
         }
         if action_l2_mean is not None:
             result["action_l2"] = float(action_l2_mean)

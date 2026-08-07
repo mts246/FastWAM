@@ -23,6 +23,7 @@ save_every: 100
 save_latest_state_every: 0   # >0 时每 N step 把最新 state 覆盖写到 <state_dir>/latest/，方便 resume
 eval_every: 50
 eval_num_inference_steps: 10
+eval_num_samples: 1          # 每次 eval 随机抽多少条 val 样本取平均（>1 指标更稳定但更慢）
 
 # training
 gradient_accumulation_steps: 1

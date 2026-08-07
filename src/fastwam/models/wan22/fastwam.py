@@ -1066,6 +1066,7 @@ class FastWAM(torch.nn.Module):
         seed: Optional[int] = None,
         rand_device: str = "cpu",
         tiled: bool = False,
+        test_action_with_infer_action: bool = True,
     ):
         return self.infer_joint(
             prompt=prompt,
@@ -1083,6 +1084,7 @@ class FastWAM(torch.nn.Module):
             seed=seed,
             rand_device=rand_device,
             tiled=tiled,
+            test_action_with_infer_action=test_action_with_infer_action,
         )
 
     def save_checkpoint(self, path, optimizer=None, step=None):

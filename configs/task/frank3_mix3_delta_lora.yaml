@@ -17,7 +17,7 @@ model:
 # 二阶段 LoRA 微调配置
 finetune:
   stage: joint
-  dit_mode: lora              # lora: 只训 attention 的 LoRA 旁路 + 投影层; full: 全量微调
+  dit_mode: full              # lora: 只训 attention 的 LoRA 旁路 + 投影层; full: 全量微调
   train_action_encoder: true
   train_action_head: true
   train_proprio_encoder: true
@@ -43,6 +43,7 @@ save_state_every: 5000
 save_latest_state_every: 200
 eval_every: 50
 eval_num_inference_steps: 10
+eval_num_samples: 16          # 每卡 eval 样本数；8卡=16条/次，取平均更稳
 
 # training
 gradient_accumulation_steps: 1
