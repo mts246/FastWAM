@@ -42,6 +42,8 @@ class RobotVideoDataset(torch.utils.data.Dataset):
         max_padding_retry: int = 3,
         concat_multi_camera: str = "horizontal", # "horizontal", "vertical", "robotwin", or None
         override_instruction: Optional[str] = None, # whether to hardcode a specific instruction for all samples, for debugging
+        skip_static_head: bool = False,
+        static_head_eps: float = 1e-3,
     ):
         self.lerobot_dataset = BaseLerobotDataset(
             dataset_dirs=dataset_dirs,
@@ -108,12 +110,67 @@ class RobotVideoDataset(torch.utils.data.Dataset):
 
             processor.set_normalizer_from_stats(dataset_stats)
             self.lerobot_dataset.set_processor(processor)
-        
+
+        self.skip_static_head = skip_static_head
+        self.static_head_eps = static_head_eps
+        self.index_map = self._build_index_map()
+
+    def _build_index_map(self):
+        """Drop the static run at the head of every episode.
+
+        Each global index is the start frame of a chunk, so removing the leading
+        indices of an episode removes exactly the samples whose whole context sits
+        in the initial "arm parked at home pose" segment. Returns None when the
+        filter is disabled, in which case indexing stays identity.
+        """
+        if not self.skip_static_head:
+            return None
+
+        base = self.lerobot_dataset
+        starts = base.episode_data_index["from"].tolist()
+        ends = base.episode_data_index["to"].tolist()
+
+        states = []
+        for sub in base.multi_dataset._datasets:
+            col = sub.hf_dataset.select_columns(["observation.state"]).with_format("numpy")
+            states.append(np.asarray(col["observation.state"], dtype=np.float64))
+        states = np.concatenate(states, axis=0)
+
+        keep = []
+        head_lens = []
+        for s, e in zip(starts, ends):
+            seg = states[s:e]
+            if len(seg) < 2:
+                keep.extend(range(s, e))
+                head_lens.append(0)
+                continue
+            step = np.linalg.norm(np.diff(seg, axis=0), axis=1)
+            moving = np.flatnonzero(step > self.static_head_eps)
+            head = int(moving[0]) if len(moving) else (e - s - 1)
+            head_lens.append(head)
+            keep.extend(range(s + head, e))
+
+        total = len(states)
+        logger.info(
+            "skip_static_head=True (eps=%g): kept %d/%d samples (%.1f%%), "
+            "head static run mean=%.1f max=%d frames",
+            self.static_head_eps, len(keep), total, 100.0 * len(keep) / max(total, 1),
+            float(np.mean(head_lens)), int(np.max(head_lens)),
+        )
+        return keep
+
     def __len__(self):
-        return len(self.lerobot_dataset)
+        if self.index_map is None:
+            return len(self.lerobot_dataset)
+        return len(self.index_map)
+
+    def _resolve_index(self, idx):
+        if self.index_map is None:
+            return idx
+        return self.index_map[idx]
 
     def _get(self, idx):
-        sample_idx = idx
+        sample_idx = self._resolve_index(idx)
         sample = None
         for attempt in range(self.max_padding_retry + 1):
             sample = self.lerobot_dataset[sample_idx]
@@ -135,7 +192,7 @@ class RobotVideoDataset(torch.utils.data.Dataset):
             if not has_pad or attempt >= self.max_padding_retry:
                 break
 
-            sample_idx = np.random.randint(len(self.lerobot_dataset))
+            sample_idx = self._resolve_index(np.random.randint(len(self)))
         
         image_is_pad = sample["image_is_pad"]
 

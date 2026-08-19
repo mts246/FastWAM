@@ -26,7 +26,9 @@ finetune:
     lambda_action: 1.0
   lora:
     experts: ["video", "action"]
-    projections: ["self_attn.q", "self_attn.v"]   # 只在 self-attention 的 q/v 加 LoRA
+    # text/proprio 只经 cross_attn 进入模型，不覆盖则模型无法按指令切换行为
+    projections: ["self_attn.q", "self_attn.k", "self_attn.v", "self_attn.o",
+                  "cross_attn.q", "cross_attn.k", "cross_attn.v", "cross_attn.o"]
     rank: 32
     alpha: 64
     dropout: 0.0

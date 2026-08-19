@@ -53,6 +53,10 @@ class Wan22Trainer:
         self.eval_every = int(cfg.eval_every)
         self.eval_num_inference_steps = int(cfg.eval_num_inference_steps)
         self.eval_num_samples = int(cfg.get("eval_num_samples", 1))
+        # When True, every eval call sees the same samples, the same diffusion
+        # timesteps and the same noise, so eval curves reflect only weight changes.
+        self.eval_deterministic = bool(cfg.get("eval_deterministic", True))
+        self.eval_seed = int(cfg.get("eval_seed", 12345))
         self.gradient_accumulation_steps = int(cfg.gradient_accumulation_steps)
         self.max_grad_norm = float(cfg.max_grad_norm)
         self.seed = int(cfg.seed)
@@ -179,6 +183,11 @@ class Wan22Trainer:
 
         val_size = len(self.val_dataset) if self.val_dataset is not None else len(self.train_dataset)
         logger.info("Train/val dataset size: %d/%d", len(self.train_dataset), val_size)
+        logger.info(
+            "Eval protocol: num_samples=%d deterministic=%s seed=%d "
+            "(deterministic pins the eval samples, diffusion timesteps and noise)",
+            self.eval_num_samples, self.eval_deterministic, self.eval_seed,
+        )
 
     def _init_wandb(self):
         if not self.wandb_enabled or not self.accelerator.is_main_process:
@@ -563,8 +572,12 @@ class Wan22Trainer:
 
         # 1. training loss
         with self.accelerator.autocast():
-            val_loss, _ = model.training_loss(sample)
+            val_loss, val_loss_dict = model.training_loss(sample)
             val_loss = val_loss.float().item()
+        # Already lambda-weighted by training_loss, so the parts sum to val_loss.
+        # -1.0 marks "not produced by this model" (e.g. video-only Wan22 has no action term).
+        val_loss_video = float(val_loss_dict.get("loss_video", -1.0))
+        val_loss_action = float(val_loss_dict.get("loss_action", -1.0))
 
         prompt = sample["prompt"][0]
         video0 = sample["video"][0]
@@ -711,6 +724,8 @@ class Wan22Trainer:
                 float(ssim_decode_vs_gt),
                 float(action_l2) if action_l2 is not None else -1.0,
                 float(action_l1) if action_l1 is not None else -1.0,
+                val_loss_video,
+                val_loss_action,
             ],
             device=self.accelerator.device,
             dtype=torch.float32,
@@ -727,27 +742,45 @@ class Wan22Trainer:
         model.eval()
 
         n_samples = max(int(self.eval_num_samples), 1)
-        rng = torch.Generator(device="cpu").manual_seed(self.global_step + self.accelerator.process_index)
+        # Sample choice. Dropping global_step from the seed pins the eval set for the
+        # whole run; process_index is kept so ranks still cover different samples.
+        if self.eval_deterministic:
+            sample_seed = self.eval_seed + self.accelerator.process_index
+        else:
+            sample_seed = self.global_step + self.accelerator.process_index
+        rng = torch.Generator(device="cpu").manual_seed(sample_seed)
         eval_indices = torch.randint(0, len(self.val_dataset), (n_samples,), generator=rng).tolist()
 
-        all_metrics = []
-        has_action = None
-        saved_video_path = None
-        for i, idx in enumerate(eval_indices):
-            sample = self._to_batched_eval_sample(self.val_dataset[idx])
-            # Only save the stitched video for the first sample to avoid N mp4 dumps.
-            metrics, video_path, sample_has_action = self._eval_single_sample(sample, save_video=(i == 0))
-            all_metrics.append(metrics)
-            if has_action is None:
-                has_action = sample_has_action
-            if i == 0:
-                saved_video_path = video_path
+        # Diffusion timestep (scheduler_continuous.sample_training_t) and the noise
+        # in training_loss both draw from the global RNG. fork_rng pins them without
+        # perturbing the training RNG stream.
+        fork_devices = [self.accelerator.device] if self.accelerator.device.type == "cuda" else []
+        with torch.random.fork_rng(devices=fork_devices, enabled=self.eval_deterministic):
+            if self.eval_deterministic:
+                torch.manual_seed(self.eval_seed)
+                if fork_devices:
+                    torch.cuda.manual_seed_all(self.eval_seed)
 
-        local_metrics = torch.stack(all_metrics).mean(dim=0, keepdim=True)  # [1, 9]
+            all_metrics = []
+            has_action = None
+            saved_video_path = None
+            for i, idx in enumerate(eval_indices):
+                sample = self._to_batched_eval_sample(self.val_dataset[idx])
+                # Only save the stitched video for the first sample to avoid N mp4 dumps.
+                metrics, video_path, sample_has_action = self._eval_single_sample(sample, save_video=(i == 0))
+                all_metrics.append(metrics)
+                if has_action is None:
+                    has_action = sample_has_action
+                if i == 0:
+                    saved_video_path = video_path
+
+        local_metrics = torch.stack(all_metrics).mean(dim=0, keepdim=True)  # [1, 11]
         gathered_metrics = self.accelerator.gather_for_metrics(local_metrics)
         mean_metrics = gathered_metrics[:, :7].mean(dim=0)
         action_l2_mean = gathered_metrics[:, 7].mean().item() if has_action else None
         action_l1_mean = gathered_metrics[:, 8].mean().item() if has_action else None
+        loss_video_mean = gathered_metrics[:, 9].mean().item()
+        loss_action_mean = gathered_metrics[:, 10].mean().item()
 
         if was_dit_training:
             self._set_dit_only_train_mode()
@@ -766,6 +799,11 @@ class Wan22Trainer:
             result["action_l2"] = float(action_l2_mean)
         if action_l1_mean is not None:
             result["action_l1"] = float(action_l1_mean)
+        # -1.0 is the sentinel written when the model does not emit that loss term.
+        if loss_video_mean >= 0.0:
+            result["loss_video"] = float(loss_video_mean)
+        if loss_action_mean >= 0.0:
+            result["loss_action"] = float(loss_action_mean)
         return result
 
     def _save_weights_checkpoint(self, step_tag: str):
@@ -984,6 +1022,10 @@ class Wan22Trainer:
                                 description += " action_l2=%.4f" % metrics["action_l2"]
                             if "action_l1" in metrics:
                                 description += " action_l1=%.4f" % metrics["action_l1"]
+                            if "loss_video" in metrics:
+                                description += " loss_video=%.4f" % metrics["loss_video"]
+                            if "loss_action" in metrics:
+                                description += " loss_action=%.4f" % metrics["loss_action"]
                             logger.info(description)
                             eval_payload = {
                                 "eval/val_loss": float(metrics["val_loss"]),
@@ -998,6 +1040,10 @@ class Wan22Trainer:
                                 eval_payload["eval/action_l2"] = float(metrics["action_l2"])
                             if "action_l1" in metrics:
                                 eval_payload["eval/action_l1"] = float(metrics["action_l1"])
+                            if "loss_video" in metrics:
+                                eval_payload["eval/loss_video"] = float(metrics["loss_video"])
+                            if "loss_action" in metrics:
+                                eval_payload["eval/loss_action"] = float(metrics["loss_action"])
                             self._wandb_log(eval_payload)
 
                     save_w = self.save_every > 0 and self.global_step % self.save_every == 0

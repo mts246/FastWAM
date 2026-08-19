@@ -17,7 +17,7 @@ model:
 # 二阶段 LoRA 微调配置
 finetune:
   stage: joint
-  dit_mode: full              # lora: 只训 attention 的 LoRA 旁路 + 投影层; full: 全量微调
+  dit_mode: lora              # lora: 只训 attention 的 LoRA 旁路 + 投影层; full: 全量微调
   train_action_encoder: true
   train_action_head: true
   train_proprio_encoder: true
@@ -26,7 +26,9 @@ finetune:
     lambda_action: 1.0
   lora:
     experts: ["video", "action"]
-    projections: ["self_attn.q", "self_attn.v"]   # 只在 self-attention 的 q/v 加 LoRA
+    # text/proprio 只经 cross_attn 进入模型，不覆盖则模型无法按指令切换行为
+    projections: ["self_attn.q", "self_attn.k", "self_attn.v", "self_attn.o",
+                  "cross_attn.q", "cross_attn.k", "cross_attn.v", "cross_attn.o"]
     rank: 32
     alpha: 64
     dropout: 0.0
@@ -43,7 +45,9 @@ save_state_every: 5000
 save_latest_state_every: 200
 eval_every: 50
 eval_num_inference_steps: 10
-eval_num_samples: 16          # 每卡 eval 样本数；8卡=16条/次，取平均更稳
+eval_num_samples: 16          # 每卡抽样数；8 卡 = 128 次抽样/次 eval（有放回，去重后约 124 条）
+eval_deterministic: true      # 每次 eval 固定同一批样本 + 同一组 timestep + 同一份噪声
+eval_seed: 12345              # 各卡实际种子 = eval_seed + rank
 
 # training
 gradient_accumulation_steps: 1

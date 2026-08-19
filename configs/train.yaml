@@ -24,6 +24,8 @@ save_latest_state_every: 0   # >0 时每 N step 把最新 state 覆盖写到 <st
 eval_every: 50
 eval_num_inference_steps: 10
 eval_num_samples: 1          # 每次 eval 随机抽多少条 val 样本取平均（>1 指标更稳定但更慢）
+eval_deterministic: true     # true=每次 eval 固定同一批样本 + 同一组 timestep + 同一份噪声，曲线只反映权重变化；false=旧的随机行为
+eval_seed: 12345             # eval_deterministic=true 时使用的固定种子
 
 # training
 gradient_accumulation_steps: 1

@@ -27,6 +27,8 @@ train:
   is_training_set: true
   pretrained_norm_stats: null
   skip_padding_as_possible: false
+  skip_static_head: true
+  static_head_eps: 1e-3
   concat_multi_camera: "robotwin"
   processor:
     _target_: fastwam.datasets.lerobot.processors.fastwam_processor.FastWAMProcessor
@@ -83,6 +85,8 @@ val:
   is_training_set: false
   pretrained_norm_stats: null
   skip_padding_as_possible: false
+  skip_static_head: true
+  static_head_eps: 1e-3
   concat_multi_camera: "robotwin"
   processor:
     _target_: fastwam.datasets.lerobot.processors.fastwam_processor.FastWAMProcessor

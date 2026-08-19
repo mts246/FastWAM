@@ -229,7 +229,16 @@ def _load_text_context(cache_dir: str, prompt: str, context_len: int) -> tuple[t
             f"Run scripts/precompute_text_embeds.py with this prompt first."
         )
     payload = torch.load(path, map_location="cpu")
-    return payload["context"], payload["mask"].bool()
+    context = payload["context"]
+    mask = payload["mask"].bool()
+    # Match training (RobotVideoDataset._get): zero the padded-token embeddings and
+    # attend to ALL positions. The cache stores the RAW T5 output (mask has ~22/128
+    # True, padded embeddings are non-zero); feeding that raw mask shifts the text
+    # cross-attention distribution and collapses generation to noise.
+    context = context.clone()
+    context[~mask] = 0.0
+    mask = torch.ones_like(mask)
+    return context, mask
 
 
 def _state_to_proprio(state_raw: torch.Tensor, norm: SingleFieldLinearNormalizer, target_dim: int) -> torch.Tensor:
@@ -486,6 +495,17 @@ class FastWAMServicer(services_pb2_grpc.AsyncInferenceServicer):
         self._active_prompt = prompts[0]
         self.context, self.context_mask = self.prompt_contexts[self._active_prompt]
 
+        # Fallback for unmatched client tasks: a FIXED random gaussian text embedding
+        # (scaled to the real T5 context, mask all-ones) used to ablate text conditioning.
+        _g = torch.Generator(device="cpu").manual_seed(0)
+        _ref = self.context
+        _valid = _ref[_ref != 0].float()
+        _std = float(_valid.std()) if _valid.numel() > 1 else 1.0
+        self._random_context = (
+            torch.randn(tuple(_ref.shape), generator=_g).to(device=self.device, dtype=_ref.dtype) * _std
+        )
+        self._random_context_mask = torch.ones_like(self.context_mask)
+
         self.per_cam_hw = tuple(args.per_cam_hw)
         self.cam_keys = list(args.cam_keys)
         self.motor_keys = list(args.motor_keys)
@@ -584,6 +604,10 @@ class FastWAMServicer(services_pb2_grpc.AsyncInferenceServicer):
                     "lerobot_features",
                     "protocol_version",
                     "fps",
+                    "task",
+                    "single_task",
+                    "instruction",
+                    "prompt",
                 )
                 if hasattr(cfg, key)
             }
@@ -697,10 +721,28 @@ class FastWAMServicer(services_pb2_grpc.AsyncInferenceServicer):
                 else:
                     LOG.info("Prompt matched (already active): %r", obs_task)
             else:
+                self._active_prompt = "<random-embed>"
+                self.context = self._random_context
+                self.context_mask = self._random_context_mask
                 LOG.warning(
-                    "Client task %r does not match any pre-loaded prompt %s; "
-                    "using default %r. Fix client --task to match dataset tasks.jsonl exactly.",
-                    obs_task, list(self.prompt_contexts.keys()), self._active_prompt)
+                    "Client task %r matched no preloaded prompt %s; using a RANDOM gaussian "
+                    "text embedding (text-conditioning ablation).",
+                    obs_task, list(self.prompt_contexts.keys()))
+        if dump and obs_task != getattr(self, "_last_dumped_prompt", None):
+            self._last_dumped_prompt = obs_task
+            try:
+                import json as _json
+                (self.dump_dir / "client_prompt.json").write_text(_json.dumps({
+                    "obs_task": obs_task,
+                    "matched": bool(obs_task in self.prompt_contexts),
+                    "active_prompt": self._active_prompt,
+                    "resolved_context": ("<random gaussian embedding>"
+                                         if self._active_prompt == "<random-embed>"
+                                         else DEFAULT_PROMPT_TEMPLATE.format(task=self._active_prompt)),
+                    "step": step,
+                }, ensure_ascii=False, indent=2))
+            except Exception as error:  # noqa: BLE001
+                LOG.warning("Failed to write client_prompt.json: %s", error)
         proprio = _state_to_proprio(state_raw, self.state_norm, self.state_target_dim).to(
             self.device, dtype=torch.bfloat16
         )

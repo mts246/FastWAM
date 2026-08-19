@@ -1,0 +1,30 @@
+{
+  "checkpoint": "./runs/franka/mix3_joint_delta_lr2e-4_bs128_full/checkpoints/weights/step_001500.pt",
+  "split": "train",
+  "means": {
+    "psnr": 26.207422256469727,
+    "ssim": 0.9039352834224701,
+    "action_l1": 0.009329977445304394,
+    "action_l2": 0.0007870183908380568
+  },
+  "samples": [
+    {
+      "idx": 3703,
+      "psnr": 27.873111724853516,
+      "ssim": 0.9206789135932922,
+      "action_l1": 0.0053492579609155655,
+      "action_l2": 0.00016776076517999172,
+      "prompt": "A video recorded from a robot's point of view executing the following instruction: pick up the cup",
+      "video": "sample_00_idx3703_psnr27.9.mp4"
+    },
+    {
+      "idx": 32115,
+      "psnr": 24.541732788085938,
+      "ssim": 0.887191653251648,
+      "action_l1": 0.013310696929693222,
+      "action_l2": 0.0014062760164961219,
+      "prompt": "A video recorded from a robot's point of view executing the following instruction: pick up the chips",
+      "video": "sample_01_idx32115_psnr24.5.mp4"
+    }
+  ]
+}
