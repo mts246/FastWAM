@@ -1,0 +1,56 @@
+# @package _global_
+
+defaults:
+  - override /data: x5_keyboard
+  - override /model: fastwam_joint
+  - _self_
+
+# dataloading
+batch_size: 16
+num_workers: 16
+
+model:
+  mot_checkpoint_mixed_attn: false
+  skip_dit_load_from_pretrain: true
+  action_dit_pretrained_path: null
+
+# 二阶段 LoRA 微调配置
+finetune:
+  stage: joint
+  dit_mode: lora
+  train_action_encoder: true
+  train_action_head: true
+  train_proprio_encoder: true
+  loss:
+    lambda_video: 1.0
+    lambda_action: 1.0
+  lora:
+    experts: ["video", "action"]
+    projections: ["self_attn.q", "self_attn.k", "self_attn.v", "self_attn.o",
+                  "cross_attn.q", "cross_attn.k", "cross_attn.v", "cross_attn.o"]
+    rank: 32
+    alpha: 64
+    dropout: 0.0
+    bias: "none"
+
+# scheduler
+lr_scheduler_type: "cosine"
+learning_rate: 2.0e-4
+num_epochs: 30
+max_steps: null
+log_every: 10
+save_every: 500
+save_state_every: 5000
+save_latest_state_every: 200
+eval_every: 50
+eval_num_inference_steps: 10
+eval_num_samples: 16
+eval_deterministic: true
+eval_seed: 12345
+
+# training
+gradient_accumulation_steps: 1
+weight_decay: 1.0e-2
+resume: checkpoints/fastwam_release/robotwin_uncond_3cam_384.pt
+warmup_proj_only: false
+reset_proj_layers: false
