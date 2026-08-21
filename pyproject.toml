@@ -40,6 +40,15 @@ dependencies = [
   "wandb==0.23.1",
 ]
 
+[project.optional-dependencies]
+deployment-server = [
+  "websockets>=15",
+]
+deployment-client = [
+  "opencv-python>=4.10",
+  "websockets>=15",
+]
+
 [tool.setuptools.package-dir]
 "" = "src"
 
