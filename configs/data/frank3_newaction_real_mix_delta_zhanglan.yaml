@@ -1,0 +1,149 @@
+train:
+  _target_: fastwam.datasets.lerobot.robot_video_dataset.RobotVideoDataset
+  dataset_dirs:
+    - /m2v_intern/genghaotian/FastWAM/data/lerobot_frank3_mix3_0804
+    - /m2v_intern/zhanglan/data/simFoundry/franka/train100_newaction+real/lerobot
+  shape_meta:
+    images:
+      - key: front
+        raw_shape: [3, 480, 640]
+        shape: [3, 240, 320]
+      - key: wrist.left
+        raw_shape: [3, 480, 640]
+        shape: [3, 240, 320]
+    action:
+      - key: default
+        raw_shape: 8
+        shape: 8
+    state:
+      - key: default
+        raw_shape: 8
+        shape: 8
+  num_frames: 33
+  global_sample_stride: 1
+  action_video_freq_ratio: 4
+  video_size: [384, 320]
+  camera_key: null
+  val_set_proportion: 0.05
+  is_training_set: true
+  pretrained_norm_stats: /m2v_intern/genghaotian/FastWAM/runs/franka/newaction_real_mix_delta_lora_zhanglan/dataset_stats.json
+  skip_padding_as_possible: false
+  skip_static_head: true
+  static_head_eps: 1e-3
+  concat_multi_camera: "robotwin"
+  processor:
+    _target_: fastwam.datasets.lerobot.processors.fastwam_processor.FastWAMProcessor
+    shape_meta: ${data.train.shape_meta}
+    num_obs_steps: ${data.train.num_frames}
+    num_output_cameras: 2
+    action_output_dim: 16
+    proprio_output_dim: 16
+    # Master switch: all augmentation is disabled unless this is set to true.
+    # This processor is called once per camera with all 33 frames, so random
+    # crop is camera-independent and temporally consistent for input/future.
+    image_augmentation:
+      _target_: fastwam.datasets.lerobot.transforms.image.ImageAugmentation
+      enabled: false
+      random_crop_enabled: true
+      crop_scale: [0.90, 0.95]
+      # null keeps the current post-transform size [240, 320].
+      crop_output_size: null
+      jpeg_enabled: true
+      jpeg_quality: [60, 95]
+      gaussian_noise_enabled: true
+      gaussian_noise_std: [0.0078431373, 0.0196078431]  # [2/255, 5/255]
+      exposure_white_balance_enabled: true
+      gamma_delta: 0.2
+      channel_gain_delta: 0.05
+      defocus_blur_enabled: true
+      defocus_sigma: [0.0, 1.5]
+      color_jitter_enabled: true
+      brightness: 0.2
+      contrast: 0.2
+      saturation: 0.2
+      hue: 0.025
+      # Keep disabled unless real images show visible directional blur.
+      motion_blur_enabled: false
+      motion_blur_probability: 0.25
+      motion_blur_kernel_size: [3, 9]
+    action_state_transforms:
+      - _target_: fastwam.datasets.lerobot.transforms.relative_action.RelativeJointTransform
+        keys: ["default"]
+    use_stepwise_action_norm: false
+    norm_default_mode: "z-score"
+    norm_exception_mode: null
+    action_state_merger:
+      _target_: fastwam.datasets.lerobot.transforms.action_state_merger.ConcatLeftAlign
+      action_target_dim: 16
+      state_target_dim: 16
+    train_transforms:
+      - _target_: fastwam.datasets.lerobot.transforms.image.ToTensor
+      - _target_: torchvision.transforms.Resize
+        size: [240, 320]
+    val_transforms:
+      - _target_: fastwam.datasets.lerobot.transforms.image.ToTensor
+      - _target_: torchvision.transforms.Resize
+        size: [240, 320]
+  text_embedding_cache_dir: ./data/text_embeds_cache/frank3_mix3_0804
+  context_len: 128
+
+val:
+  _target_: fastwam.datasets.lerobot.robot_video_dataset.RobotVideoDataset
+  dataset_dirs:
+    - /m2v_intern/genghaotian/FastWAM/data/lerobot_frank3_mix3_0804
+    - /m2v_intern/zhanglan/data/simFoundry/franka/train100_newaction+real/lerobot
+  shape_meta:
+    images:
+      - key: front
+        raw_shape: [3, 480, 640]
+        shape: [3, 240, 320]
+      - key: wrist.left
+        raw_shape: [3, 480, 640]
+        shape: [3, 240, 320]
+    action:
+      - key: default
+        raw_shape: 8
+        shape: 8
+    state:
+      - key: default
+        raw_shape: 8
+        shape: 8
+  num_frames: 33
+  global_sample_stride: 1
+  action_video_freq_ratio: 4
+  video_size: [384, 320]
+  camera_key: null
+  val_set_proportion: 0.05
+  is_training_set: false
+  pretrained_norm_stats: /m2v_intern/genghaotian/FastWAM/runs/franka/newaction_real_mix_delta_lora_zhanglan/dataset_stats.json
+  skip_padding_as_possible: false
+  skip_static_head: false
+  static_head_eps: 1e-3
+  concat_multi_camera: "robotwin"
+  processor:
+    _target_: fastwam.datasets.lerobot.processors.fastwam_processor.FastWAMProcessor
+    shape_meta: ${data.val.shape_meta}
+    num_obs_steps: ${data.val.num_frames}
+    num_output_cameras: 2
+    action_output_dim: 16
+    proprio_output_dim: 16
+    action_state_transforms:
+      - _target_: fastwam.datasets.lerobot.transforms.relative_action.RelativeJointTransform
+        keys: ["default"]
+    use_stepwise_action_norm: false
+    norm_default_mode: "z-score"
+    norm_exception_mode: null
+    action_state_merger:
+      _target_: fastwam.datasets.lerobot.transforms.action_state_merger.ConcatLeftAlign
+      action_target_dim: 16
+      state_target_dim: 16
+    train_transforms:
+      - _target_: fastwam.datasets.lerobot.transforms.image.ToTensor
+      - _target_: torchvision.transforms.Resize
+        size: [240, 320]
+    val_transforms:
+      - _target_: fastwam.datasets.lerobot.transforms.image.ToTensor
+      - _target_: torchvision.transforms.Resize
+        size: [240, 320]
+  text_embedding_cache_dir: ./data/text_embeds_cache/frank3_mix3_0804
+  context_len: 128

@@ -19,6 +19,7 @@ num_epochs: 5
 max_steps: null
 log_every: 10
 save_every: 2500
+save_latest_state_every: 200
 eval_every: 500
 
 # training

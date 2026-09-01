@@ -33,6 +33,7 @@ class FastWAMProcessor(BaseProcessor):
         # image transform
         train_transforms: Dict[str, List[Any]] | None,
         val_transforms: Dict[str, List[Any]] | None, 
+        image_augmentation: Optional[Any] = None,
 
         # instruction transform
         drop_high_level_prob: float = 1.0,
@@ -53,6 +54,7 @@ class FastWAMProcessor(BaseProcessor):
         # image
         self.train_transforms = train_transforms
         self.val_transforms = val_transforms
+        self.image_augmentation = image_augmentation
 
         self._is_train = None
 
@@ -223,6 +225,11 @@ class FastWAMProcessor(BaseProcessor):
             current_transforms = transforms[key] if isinstance(transforms, dict) else transforms
             for trans in current_transforms:
                 image = trans(image)
+            # One call covers the complete sequence, so geometric parameters are
+            # shared by input and future frames. This loop is per camera, which
+            # keeps crop parameters independent across camera views.
+            if self.is_train and self.image_augmentation is not None:
+                image = self.image_augmentation(image)
             
             meta_shape = [self.num_obs_steps] + shape
             assert image.shape == meta_shape, \

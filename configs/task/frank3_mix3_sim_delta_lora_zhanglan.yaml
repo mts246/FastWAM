@@ -1,0 +1,59 @@
+# @package _global_
+
+defaults:
+  - override /data: frank3_mix3_sim_delta_zhanglan
+  - override /model: fastwam_joint          # 改为 fastwam_joint 即切换 joint 模式
+  - _self_
+
+# dataloading
+batch_size: 16
+num_workers: 16
+
+model:
+  mot_checkpoint_mixed_attn: false
+  skip_dit_load_from_pretrain: true
+  action_dit_pretrained_path: null
+
+# 二阶段 LoRA 微调配置
+finetune:
+  stage: joint
+  dit_mode: lora              # lora: 只训 attention 的 LoRA 旁路 + 投影层; full: 全量微调
+  train_action_encoder: true
+  train_action_head: true
+  train_proprio_encoder: true
+  loss:
+    lambda_video: 1.0
+    lambda_action: 1.0
+  lora:
+    experts: ["video", "action"]
+    # text/proprio 只经 cross_attn 进入模型，不覆盖则模型无法按指令切换行为
+    projections: ["self_attn.q", "self_attn.k", "self_attn.v", "self_attn.o",
+                  "cross_attn.q", "cross_attn.k", "cross_attn.v", "cross_attn.o"]
+    rank: 32
+    alpha: 64
+    dropout: 0.0
+    bias: "none"
+
+# scheduler
+lr_scheduler_type: "cosine"
+learning_rate: 2.0e-4
+num_epochs: 30
+max_steps: null
+log_every: 10
+save_every: 500
+save_state_every: 5000
+save_latest_state_every: 200
+eval_every: 50
+eval_num_inference_steps: 10
+eval_num_samples: 16          # 每卡抽样数；8 卡 = 128 次抽样/次 eval（有放回，去重后约 124 条）
+eval_deterministic: true      # 每次 eval 固定同一批样本 + 同一组 timestep + 同一份噪声
+eval_seed: 12345              # 各卡实际种子 = eval_seed + rank
+
+# training
+gradient_accumulation_steps: 1
+weight_decay: 1.0e-2
+
+# resume 一阶段 warmup 训出的 .pt（权重在 prepare 前加载，保证 master 一致）
+resume: null
+warmup_proj_only: false
+reset_proj_layers: false       # 二阶段保留一阶段训好的投影层

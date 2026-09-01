@@ -1,0 +1,55 @@
+# @package _global_
+
+defaults:
+  - override /data: frank3_newaction_sim_delta_zhanglan
+  - override /model: fastwam_joint
+  - _self_
+
+# H800 80 GB: effective batch size = 8 GPUs * 8 * 2 = 128.
+batch_size: 8
+num_workers: 16
+
+model:
+  mot_checkpoint_mixed_attn: false
+  skip_dit_load_from_pretrain: true
+  action_dit_pretrained_path: null
+
+finetune:
+  stage: joint
+  dit_mode: lora
+  train_action_encoder: true
+  train_action_head: true
+  train_proprio_encoder: true
+  loss:
+    lambda_video: 1.0
+    lambda_action: 1.0
+  lora:
+    experts: ["video", "action"]
+    projections: ["self_attn.q", "self_attn.k", "self_attn.v", "self_attn.o",
+                  "cross_attn.q", "cross_attn.k", "cross_attn.v", "cross_attn.o"]
+    rank: 32
+    alpha: 64
+    dropout: 0.0
+    bias: "none"
+
+lr_scheduler_type: "cosine"
+learning_rate: 2.0e-4
+num_epochs: 30
+max_steps: null
+log_every: 10
+save_every: 500
+save_state_every: 5000
+save_latest_state_every: 200
+eval_every: 50
+eval_num_inference_steps: 10
+eval_num_samples: 16
+eval_deterministic: true
+eval_seed: 12345
+
+gradient_accumulation_steps: 2
+weight_decay: 1.0e-2
+
+# Shared warm-start weights; optimizer/scheduler start from step zero.
+resume: /m2v_intern/genghaotian/FastWAM/runs/franka/mix3_joint_delta_lr1e-4_bs128_warmup/checkpoints/weights/step_001000.pt
+warmup_proj_only: false
+reset_proj_layers: false

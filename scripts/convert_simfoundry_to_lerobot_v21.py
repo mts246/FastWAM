@@ -62,23 +62,33 @@ from PIL import Image
 
 CHUNK_SIZE = 1000
 DEMO_GROUP = "data/demo_0"
+DEFAULT_TASK = "pick up the cup"
 FRONT_KEY = "observation.images.front"
 WRIST_KEY = "observation.images.wrist.left"
 IMAGE_KEYS = [FRONT_KEY, WRIST_KEY]
 TRAJ_RE = re.compile(r"^traj_(\d+)_(\d+)_(a(\d+)e(\d+)_(\d+)steps)\.hdf5$")
 
 
-def parse_args() -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description=__doc__,
+def parse_args(description: str | None = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description=description or __doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--src", required=True, help="simFoundry directory holding *.hdf5 + manifest.jsonl")
     ap.add_argument("--dst", required=True, help="Destination v2.1 video dataset")
-    ap.add_argument("--task", default="pick up the cup",
-                    help="Task instruction written to tasks.jsonl (default matches mix3 task_index 0)")
+    ap.add_argument("--task", default=None,
+                    help="Task instruction override; default reads the 'instruction' attr of "
+                         "each hdf5 demo, falling back to 'pick up the cup' when absent")
     ap.add_argument("--fps", type=int, default=30, help="Frame rate (default 30, matches preview mp4)")
     ap.add_argument("--limit", type=int, default=None, help="Only convert first N trajectories (debug)")
     ap.add_argument("--stats-frames", type=int, default=32,
                     help="Frames sampled per episode for image stats (default 32)")
+    ap.add_argument(
+        "--zero-closed-gripper-threshold",
+        type=float,
+        default=None,
+        metavar="VALUE",
+        help="Replace action gripper values <= VALUE with the hard-close command 0. "
+             "This is opt-in; 0.2 is an aggressive setting for thin objects.",
+    )
     return ap.parse_args()
 
 
@@ -141,6 +151,9 @@ def read_trajectory(path: Path) -> Dict[str, Any]:
         head = [bytes(b) for b in g["obs/head_jpeg"][:]]
         wrist = [bytes(b) for b in g["obs/wrist_jpeg"][:]]
         reward = np.asarray(g["rewards"][:], dtype=np.float32)
+        instruction = g.attrs.get("instruction", None)
+        if isinstance(instruction, bytes):
+            instruction = instruction.decode("utf-8")
 
     if gripper.ndim == 1:
         gripper = gripper[:, None]
@@ -150,7 +163,8 @@ def read_trajectory(path: Path) -> Dict[str, Any]:
     if len(lengths) != 1:
         raise ValueError(f"{path.name}: inconsistent lengths state/action/head/wrist={lengths}")
     return {"state": state, "action": action, "head": head, "wrist": wrist,
-            "reward": reward, "length": len(state)}
+            "reward": reward, "length": len(state),
+            "instruction": str(instruction) if instruction is not None else None}
 
 
 def encode_jpegs_to_mp4(jpegs: List[bytes], out_path: Path, fps: int) -> None:
@@ -222,7 +236,7 @@ def image_stats(jpegs: List[bytes], max_samples: int) -> dict:
     }
 
 
-def build_info(n_episodes: int, total_frames: int, fps: int) -> dict:
+def build_info(n_episodes: int, total_frames: int, fps: int, n_tasks: int) -> dict:
     video_info = {
         "video.height": 480,
         "video.width": 640,
@@ -259,7 +273,7 @@ def build_info(n_episodes: int, total_frames: int, fps: int) -> dict:
         "robot_type": "franka_fr3",
         "total_episodes": n_episodes,
         "total_frames": total_frames,
-        "total_tasks": 1,
+        "total_tasks": n_tasks,
         "total_videos": n_episodes * len(IMAGE_KEYS),
         "total_chunks": (n_episodes + CHUNK_SIZE - 1) // CHUNK_SIZE,
         "chunks_size": CHUNK_SIZE,
@@ -271,8 +285,8 @@ def build_info(n_episodes: int, total_frames: int, fps: int) -> dict:
     }
 
 
-def main() -> None:
-    args = parse_args()
+def main(trajectory_reader=read_trajectory, description: str | None = None) -> None:
+    args = parse_args(description=description)
     src = Path(args.src).resolve()
     dst = Path(args.dst).resolve()
     if dst.exists():
@@ -280,7 +294,8 @@ def main() -> None:
 
     print(f"[simfoundry->v2.1] src={src}")
     print(f"[simfoundry->v2.1] dst={dst}")
-    print(f"[simfoundry->v2.1] fps={args.fps}  task={args.task!r}")
+    task_desc = repr(args.task) if args.task else "<from hdf5 instruction attr>"
+    print(f"[simfoundry->v2.1] fps={args.fps}  task={task_desc}")
 
     trajectories = collect_all(src)
     if args.limit is not None:
@@ -297,21 +312,34 @@ def main() -> None:
     episodes_meta: List[dict] = []
     episodes_stats: List[dict] = []
     source_rows: List[dict] = []
+    task_to_index: Dict[str, int] = {}
     global_index = 0
     total_frames = 0
     state_min = np.full(8, np.inf)
     state_max = np.full(8, -np.inf)
     n_success = 0
+    n_zeroed_gripper_actions = 0
 
     for eidx, (traj_id, n_renders, path) in enumerate(trajectories):
-        traj = read_trajectory(path)
+        traj = trajectory_reader(path)
+        if args.zero_closed_gripper_threshold is not None:
+            action = traj["action"].copy()
+            closed = action[:, -1] <= args.zero_closed_gripper_threshold
+            n_zeroed_gripper_actions += int(closed.sum())
+            action[closed, -1] = 0.0
+            traj["action"] = action
         n = traj["length"]
         ep_chunk = eidx // CHUNK_SIZE
+
+        task = args.task or traj["instruction"] or DEFAULT_TASK
+        if task not in task_to_index:
+            task_to_index[task] = len(task_to_index)
+        task_idx = task_to_index[task]
 
         frame_index = np.arange(n, dtype=np.int64)
         index_col = np.arange(global_index, global_index + n, dtype=np.int64)
         episode_index_col = np.full(n, eidx, dtype=np.int64)
-        task_index_col = np.zeros(n, dtype=np.int64)
+        task_index_col = np.full(n, task_idx, dtype=np.int64)
         timestamp_col = (frame_index / float(args.fps)).astype(np.float32)
 
         table = pa.table({
@@ -343,10 +371,10 @@ def main() -> None:
             ep_stats[key] = scalar_stats(arr)
         episodes_stats.append({"episode_index": eidx, "stats": ep_stats})
 
-        episodes_meta.append({"episode_index": eidx, "tasks": [args.task], "length": n})
+        episodes_meta.append({"episode_index": eidx, "tasks": [task], "length": n})
 
         row = {"episode_index": eidx, "traj_id": traj_id, "n_renders": n_renders,
-               "source_file": path.name}
+               "source_file": path.name, "task": task}
         meta = manifest.get(path.name)
         if meta is not None:
             for key in ("attempt", "env", "layout_id", "src_demo", "obj_pos", "ik_fails"):
@@ -362,12 +390,14 @@ def main() -> None:
         global_index += n
         print(f"  episode {eidx:3d} <- {traj_id:24s} {n:4d} frames")
 
-    write_jsonl(dst / "meta" / "tasks.jsonl", [{"task_index": 0, "task": args.task}])
+    tasks_sorted = sorted(task_to_index.items(), key=lambda kv: kv[1])
+    write_jsonl(dst / "meta" / "tasks.jsonl",
+                [{"task_index": i, "task": t} for t, i in tasks_sorted])
     write_jsonl(dst / "meta" / "episodes.jsonl", episodes_meta)
     write_jsonl(dst / "meta" / "episodes_stats.jsonl", episodes_stats)
     write_jsonl(dst / "simfoundry_source.jsonl", source_rows)
 
-    info = build_info(len(episodes_meta), total_frames, args.fps)
+    info = build_info(len(episodes_meta), total_frames, args.fps, len(task_to_index))
     (dst / "meta" / "info.json").write_text(json.dumps(info, indent=4))
 
     n_parq = len(list((dst / "data").rglob("*.parquet")))
@@ -377,12 +407,17 @@ def main() -> None:
     print(f"  parquet: {n_parq}")
     print(f"  videos:  {n_mp4} (expect {len(episodes_meta) * len(IMAGE_KEYS)})")
     print(f"  success: {n_success}/{len(episodes_meta)}")
+    print(f"  tasks:   {len(task_to_index)} -> {[t for t, _ in tasks_sorted]}")
+    if args.zero_closed_gripper_threshold is not None:
+        print(f"  zeroed gripper actions: {n_zeroed_gripper_actions} "
+              f"(threshold <= {args.zero_closed_gripper_threshold:g})")
     print(f"  state[0:7] joint range: [{state_min[:7].min():.3f}, {state_max[:7].max():.3f}]")
     print(f"  state[7]  gripper range: [{state_min[7]:.4f}, {state_max[7]:.4f}]")
     print("\n  Next steps:")
     print(f"    1. verify gripper scale against mix3 (open=0.9444, closed=0.459/0.015/0.058)")
-    print(f"    2. precompute text embeds if the task string is new:")
-    print(f"       python scripts/precompute_text_embeds.py  # prompt: {args.task!r}")
+    print(f"    2. precompute text embeds for any task string not already cached:")
+    for t, _ in tasks_sorted:
+        print(f"       {t!r}")
     print(f"    3. point a configs/data/*.yaml dataset_dirs entry at {dst}")
 
 
